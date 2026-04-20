@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">英语记单词</string>
+    <string name="reminder_channel_name">单词提醒</string>
+    <string name="reminder_channel_description">按你设定的节奏弹出单词小测</string>
+    <string name="reminder_notification_title">单词提醒进行中</string>
+    <string name="reminder_notification_text">记忆服务已开启，系统会定时弹题。</string>
+    <string name="reminder_notification_subtitle">下一轮提醒</string>
+    <string name="reminder_notification_countdown_text">距离下一轮还有 %1$s</string>
+    <string name="reminder_notification_due_now">下一轮已到点，马上会弹出</string>
+    <string name="reminder_notification_waiting_unlock">下一轮已准备好，解锁后会立刻弹出</string>
+    <string name="reminder_notification_empty_deck">当前轮次还没有单词，先去添加后才会开始提醒</string>
+</resources>
