@@ -38,16 +38,23 @@ data class WordEntryEntity(
     @ColumnInfo(defaultValue = "''") val partOfSpeech: String = "",
     val definitionsZh: List<String>,
     val primaryDefinitionZh: String,
+    @ColumnInfo(defaultValue = "''") val memoryHint: String = "",
     val source: WordSource,
     val createdAt: Long,
+    @ColumnInfo(defaultValue = "0") val reviewCount: Int = 0,
+    @ColumnInfo(defaultValue = "0") val reviewIntervalDays: Int = 0,
+    @ColumnInfo(defaultValue = "2.5") val reviewEaseFactor: Double = 2.5,
+    @ColumnInfo(defaultValue = "0") val reviewDueAt: Long = 0,
+    val lastReviewedAt: Long? = null,
+    @ColumnInfo(defaultValue = "0") val lapseCount: Int = 0,
 )
 
 @Entity(
-    tableName = "daily_deck_items",
-    primaryKeys = ["date", "wordId"],
+    tableName = "round_deck_items",
+    primaryKeys = ["roundKey", "wordId"],
 )
-data class DailyDeckEntity(
-    val date: String,
+data class RoundDeckEntity(
+    val roundKey: String,
     val wordId: Long,
     val addedFrom: AddSource,
     val status: LearningStatus,
@@ -62,7 +69,7 @@ data class DailyDeckEntity(
 @Entity(tableName = "quiz_records")
 data class QuizRecordEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
-    val date: String,
+    val roundKey: String,
     val wordId: Long,
     val askedAt: Long,
     val mode: QuizMode,
@@ -73,8 +80,8 @@ data class QuizRecordEntity(
     @ColumnInfo(defaultValue = "'UNSPECIFIED'") val memoryStrength: MemoryStrength = MemoryStrength.UNSPECIFIED,
 )
 
-data class DeckWordRow(
-    val date: String,
+data class RoundWordRow(
+    val roundKey: String,
     val wordId: Long,
     val addedFrom: AddSource,
     val status: LearningStatus,
@@ -88,6 +95,7 @@ data class DeckWordRow(
     val partOfSpeech: String,
     val primaryDefinitionZh: String,
     val definitionsZh: List<String>,
+    val memoryHint: String,
     val source: WordSource,
 )
 
@@ -182,33 +190,36 @@ interface WordDao {
     @Query("SELECT * FROM word_entries WHERE id = :id LIMIT 1")
     suspend fun findById(id: Long): WordEntryEntity?
 
+    @Query("SELECT * FROM word_entries WHERE id IN (:ids)")
+    suspend fun findByIds(ids: List<Long>): List<WordEntryEntity>
+
     @Query("SELECT * FROM word_entries WHERE id != :excludeId ORDER BY RANDOM() LIMIT :limit")
     suspend fun getRandomWordsExcept(excludeId: Long, limit: Int): List<WordEntryEntity>
 }
 
 @Dao
-interface DailyDeckDao {
+interface RoundDeckDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insert(item: DailyDeckEntity): Long
+    suspend fun insert(item: RoundDeckEntity): Long
 
     @Update
-    suspend fun update(item: DailyDeckEntity): Int
+    suspend fun update(item: RoundDeckEntity): Int
 
-    @Query("SELECT * FROM daily_deck_items WHERE date = :date AND wordId = :wordId LIMIT 1")
-    suspend fun findByDateAndWord(date: String, wordId: Long): DailyDeckEntity?
+    @Query("SELECT * FROM round_deck_items WHERE roundKey = :roundKey AND wordId = :wordId LIMIT 1")
+    suspend fun findByRoundKeyAndWord(roundKey: String, wordId: Long): RoundDeckEntity?
 
-    @Query("SELECT * FROM daily_deck_items WHERE date = :date")
-    suspend fun getByDate(date: String): List<DailyDeckEntity>
+    @Query("SELECT * FROM round_deck_items WHERE roundKey = :roundKey")
+    suspend fun getByRoundKey(roundKey: String): List<RoundDeckEntity>
 
-    @Query("SELECT * FROM daily_deck_items WHERE date = :date AND isArchived = 0")
-    suspend fun getActiveByDate(date: String): List<DailyDeckEntity>
+    @Query("SELECT * FROM round_deck_items WHERE roundKey = :roundKey AND isArchived = 0")
+    suspend fun getActiveByRoundKey(roundKey: String): List<RoundDeckEntity>
 
-    @Query("SELECT * FROM daily_deck_items ORDER BY date DESC, wordId ASC")
-    fun observeAll(): Flow<List<DailyDeckEntity>>
+    @Query("SELECT * FROM round_deck_items ORDER BY roundKey DESC, wordId ASC")
+    fun observeAll(): Flow<List<RoundDeckEntity>>
 
     @Query(
         """
-        SELECT d.date AS date,
+        SELECT d.roundKey AS roundKey,
                d.wordId AS wordId,
                d.addedFrom AS addedFrom,
                d.status AS status,
@@ -222,10 +233,11 @@ interface DailyDeckDao {
                w.partOfSpeech AS partOfSpeech,
                w.primaryDefinitionZh AS primaryDefinitionZh,
                w.definitionsZh AS definitionsZh,
+               w.memoryHint AS memoryHint,
                w.source AS source
-        FROM daily_deck_items d
+        FROM round_deck_items d
         INNER JOIN word_entries w ON w.id = d.wordId
-        WHERE d.date = :date
+        WHERE d.roundKey = :roundKey
           AND d.isArchived = 0
         ORDER BY
             CASE d.status
@@ -237,11 +249,11 @@ interface DailyDeckDao {
             w.word ASC
         """
     )
-    fun observeDeckWordsByDate(date: String): Flow<List<DeckWordRow>>
+    fun observeDeckWordsByRoundKey(roundKey: String): Flow<List<RoundWordRow>>
 
     @Query(
         """
-        SELECT d.date AS date,
+        SELECT d.roundKey AS roundKey,
                d.wordId AS wordId,
                d.addedFrom AS addedFrom,
                d.status AS status,
@@ -255,18 +267,19 @@ interface DailyDeckDao {
                w.partOfSpeech AS partOfSpeech,
                w.primaryDefinitionZh AS primaryDefinitionZh,
                w.definitionsZh AS definitionsZh,
+               w.memoryHint AS memoryHint,
                w.source AS source
-        FROM daily_deck_items d
+        FROM round_deck_items d
         INNER JOIN word_entries w ON w.id = d.wordId
-        WHERE d.date = :date
+        WHERE d.roundKey = :roundKey
           AND d.isArchived = 0
         """
     )
-    suspend fun getDeckWordsByDate(date: String): List<DeckWordRow>
+    suspend fun getDeckWordsByRoundKey(roundKey: String): List<RoundWordRow>
 
     @Query(
         """
-        SELECT d.date AS date,
+        SELECT d.roundKey AS roundKey,
                d.wordId AS wordId,
                d.addedFrom AS addedFrom,
                d.status AS status,
@@ -280,23 +293,24 @@ interface DailyDeckDao {
                w.partOfSpeech AS partOfSpeech,
                w.primaryDefinitionZh AS primaryDefinitionZh,
                w.definitionsZh AS definitionsZh,
+               w.memoryHint AS memoryHint,
                w.source AS source
-        FROM daily_deck_items d
+        FROM round_deck_items d
         INNER JOIN word_entries w ON w.id = d.wordId
-        ORDER BY d.date DESC, d.archivedAt DESC, d.lastAskedAt DESC, w.word ASC
+        ORDER BY d.roundKey DESC, d.archivedAt DESC, d.lastAskedAt DESC, w.word ASC
         """
     )
-    fun observeAllDeckWords(): Flow<List<DeckWordRow>>
+    fun observeAllDeckWords(): Flow<List<RoundWordRow>>
 
     @Query(
         """
-        UPDATE daily_deck_items
+        UPDATE round_deck_items
         SET isArchived = 1,
             archivedAt = :archivedAt
-        WHERE date = :date AND isArchived = 0
+        WHERE roundKey = :roundKey AND isArchived = 0
         """
     )
-    suspend fun archiveByDate(date: String, archivedAt: Long): Int
+    suspend fun archiveByRoundKey(roundKey: String, archivedAt: Long): Int
 }
 
 @Dao
@@ -304,8 +318,8 @@ interface QuizRecordDao {
     @Insert
     suspend fun insert(record: QuizRecordEntity): Long
 
-    @Query("SELECT * FROM quiz_records WHERE date = :date ORDER BY askedAt DESC")
-    fun observeByDate(date: String): Flow<List<QuizRecordEntity>>
+    @Query("SELECT * FROM quiz_records WHERE roundKey = :roundKey ORDER BY askedAt DESC")
+    fun observeByRoundKey(roundKey: String): Flow<List<QuizRecordEntity>>
 
     @Query("SELECT * FROM quiz_records ORDER BY askedAt DESC")
     fun observeAll(): Flow<List<QuizRecordEntity>>
@@ -316,14 +330,14 @@ interface QuizRecordDao {
         FROM quiz_records q
         WHERE q.memoryStrength = :memoryStrength
           AND q.result != 'SNOOZED'
-          AND (:excludeDate IS NULL OR q.date != :excludeDate)
+          AND (:excludeRoundKey IS NULL OR q.roundKey != :excludeRoundKey)
           AND (:excludeWordId IS NULL OR q.wordId != :excludeWordId)
           AND q.askedAt = (
               SELECT MAX(q2.askedAt)
               FROM quiz_records q2
               WHERE q2.wordId = q.wordId
                 AND q2.result != 'SNOOZED'
-                AND (:excludeDate IS NULL OR q2.date != :excludeDate)
+                AND (:excludeRoundKey IS NULL OR q2.roundKey != :excludeRoundKey)
           )
         ORDER BY q.askedAt DESC
         LIMIT :limit
@@ -331,21 +345,21 @@ interface QuizRecordDao {
     )
     suspend fun getHistoricalReviewWordIdsByStrength(
         memoryStrength: MemoryStrength,
-        excludeDate: String?,
+        excludeRoundKey: String?,
         excludeWordId: Long?,
         limit: Int,
     ): List<Long>
 }
 
 @Database(
-    entities = [WordEntryEntity::class, DailyDeckEntity::class, QuizRecordEntity::class],
-    version = 4,
+    entities = [WordEntryEntity::class, RoundDeckEntity::class, QuizRecordEntity::class],
+    version = 7,
     exportSchema = false,
 )
 @TypeConverters(AppTypeConverters::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun wordDao(): WordDao
-    abstract fun dailyDeckDao(): DailyDeckDao
+    abstract fun roundDeckDao(): RoundDeckDao
     abstract fun quizRecordDao(): QuizRecordDao
 }
 
@@ -372,6 +386,103 @@ val MIGRATION_3_4 = object : Migration(3, 4) {
     override fun migrate(database: SupportSQLiteDatabase) {
         database.execSQL(
             "ALTER TABLE quiz_records ADD COLUMN memoryStrength TEXT NOT NULL DEFAULT 'UNSPECIFIED'"
+        )
+    }
+}
+
+val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(database: SupportSQLiteDatabase) {
+        database.execSQL(
+            "ALTER TABLE word_entries ADD COLUMN reviewCount INTEGER NOT NULL DEFAULT 0"
+        )
+        database.execSQL(
+            "ALTER TABLE word_entries ADD COLUMN reviewIntervalDays INTEGER NOT NULL DEFAULT 0"
+        )
+        database.execSQL(
+            "ALTER TABLE word_entries ADD COLUMN reviewEaseFactor REAL NOT NULL DEFAULT 2.5"
+        )
+        database.execSQL(
+            "ALTER TABLE word_entries ADD COLUMN reviewDueAt INTEGER NOT NULL DEFAULT 0"
+        )
+        database.execSQL(
+            "ALTER TABLE word_entries ADD COLUMN lastReviewedAt INTEGER"
+        )
+        database.execSQL(
+            "ALTER TABLE word_entries ADD COLUMN lapseCount INTEGER NOT NULL DEFAULT 0"
+        )
+    }
+}
+
+val MIGRATION_5_6 = object : Migration(5, 6) {
+    override fun migrate(database: SupportSQLiteDatabase) {
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS round_deck_items (
+                roundKey TEXT NOT NULL,
+                wordId INTEGER NOT NULL,
+                addedFrom TEXT NOT NULL,
+                status TEXT NOT NULL,
+                correctCount INTEGER NOT NULL,
+                wrongCount INTEGER NOT NULL,
+                lastAskedAt INTEGER,
+                nextEligibleAt INTEGER NOT NULL,
+                isArchived INTEGER NOT NULL DEFAULT 0,
+                archivedAt INTEGER,
+                PRIMARY KEY(roundKey, wordId)
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            INSERT INTO round_deck_items (
+                roundKey, wordId, addedFrom, status, correctCount, wrongCount,
+                lastAskedAt, nextEligibleAt, isArchived, archivedAt
+            )
+            SELECT
+                date, wordId, addedFrom, status, correctCount, wrongCount,
+                lastAskedAt, nextEligibleAt, isArchived, archivedAt
+            FROM daily_deck_items
+            """.trimIndent()
+        )
+        database.execSQL("DROP TABLE daily_deck_items")
+
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS quiz_records_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                roundKey TEXT NOT NULL,
+                wordId INTEGER NOT NULL,
+                askedAt INTEGER NOT NULL,
+                mode TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                correctAnswer TEXT NOT NULL,
+                selectedAnswer TEXT,
+                result TEXT NOT NULL,
+                memoryStrength TEXT NOT NULL DEFAULT 'UNSPECIFIED'
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            INSERT INTO quiz_records_new (
+                id, roundKey, wordId, askedAt, mode, prompt,
+                correctAnswer, selectedAnswer, result, memoryStrength
+            )
+            SELECT
+                id, date, wordId, askedAt, mode, prompt,
+                correctAnswer, selectedAnswer, result, memoryStrength
+            FROM quiz_records
+            """.trimIndent()
+        )
+        database.execSQL("DROP TABLE quiz_records")
+        database.execSQL("ALTER TABLE quiz_records_new RENAME TO quiz_records")
+    }
+}
+
+val MIGRATION_6_7 = object : Migration(6, 7) {
+    override fun migrate(database: SupportSQLiteDatabase) {
+        database.execSQL(
+            "ALTER TABLE word_entries ADD COLUMN memoryHint TEXT NOT NULL DEFAULT ''"
         )
     }
 }
@@ -422,6 +533,7 @@ object Cet4AssetParser {
                 partOfSpeech = partOfSpeech,
                 definitionsZh = definitions,
                 primaryDefinitionZh = definitions.first(),
+                memoryHint = "",
                 source = WordSource.CET4,
                 createdAt = now,
             )

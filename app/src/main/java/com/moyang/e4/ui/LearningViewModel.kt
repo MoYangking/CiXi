@@ -3,19 +3,20 @@ package com.moyang.e4.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.moyang.e4.AppContainer
 import com.moyang.e4.data.AddSource
 import com.moyang.e4.data.AddWordResult
 import com.moyang.e4.data.AppSettings
-import com.moyang.e4.data.HistoryDay
-import com.moyang.e4.data.MemoryStrength
-import com.moyang.e4.data.QuizQuestion
-import com.moyang.e4.data.QuizRecordResult
+import com.moyang.e4.data.CurrentRoundDashboard
+import com.moyang.e4.data.LearningRepository
 import com.moyang.e4.data.ReviewBookType
 import com.moyang.e4.data.ReviewBooksDashboard
-import com.moyang.e4.data.TodayDashboard
+import com.moyang.e4.data.RoundHistory
+import com.moyang.e4.data.SettingsRepository
 import com.moyang.e4.data.WordEntry
 import com.moyang.e4.data.WordTextNormalizer
+import com.moyang.e4.reminder.ReminderKeepAlivePermissions
+import com.moyang.e4.reminder.ReminderKeepAliveStatus
+import com.moyang.e4.reminder.ReminderController
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -24,6 +25,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -33,35 +35,32 @@ data class ManualMeaningDialogState(
     val reason: String?,
 )
 
-private data class ActiveReviewSession(
-    val type: ReviewBookType,
-    val allowedWordIds: Set<Long>,
-    val remainingCount: Int,
-)
-
-class AppViewModel(
-    private val container: AppContainer,
+class LearningViewModel(
+    private val learningRepository: LearningRepository,
+    private val settingsRepository: SettingsRepository,
+    private val reminderController: ReminderController,
 ) : ViewModel() {
     private val manualQueue = ArrayDeque<ManualMeaningDialogState>()
     private val _searchResults = MutableStateFlow<List<WordEntry>>(emptyList())
     private val _manualDialog = MutableStateFlow<ManualMeaningDialogState?>(null)
     private val _isBusy = MutableStateFlow(false)
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    private val _keepAlivePermissions = MutableStateFlow(reminderController.snapshotKeepAlivePermissions())
     private var searchJob: Job? = null
 
-    val settings: StateFlow<AppSettings> = container.wordRepository.observeSettings()
+    val settings: StateFlow<AppSettings> = settingsRepository.settings
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000),
             initialValue = AppSettings(),
         )
 
-    val todayDashboard: StateFlow<TodayDashboard> = settings
-        .flatMapLatest { container.wordRepository.observeTodayDashboard(it.activeRoundKey) }
+    val currentRoundDashboard: StateFlow<CurrentRoundDashboard> = settings
+        .flatMapLatest { learningRepository.observeCurrentRoundDashboard(it.activeRoundKey) }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000),
-            initialValue = TodayDashboard(
+            initialValue = CurrentRoundDashboard(
                 totalWords = 0,
                 answeredCount = 0,
                 correctRate = 0f,
@@ -70,14 +69,14 @@ class AppViewModel(
             ),
         )
 
-    val historyDays: StateFlow<List<HistoryDay>> = container.wordRepository.observeHistory()
+    val roundHistory: StateFlow<List<RoundHistory>> = learningRepository.observeRoundHistory()
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000),
             initialValue = emptyList(),
         )
 
-    val reviewBooks: StateFlow<ReviewBooksDashboard> = container.wordRepository.observeReviewBooks()
+    val reviewBooks: StateFlow<ReviewBooksDashboard> = learningRepository.observeReviewBooks()
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000),
@@ -86,10 +85,26 @@ class AppViewModel(
 
     val searchResults: StateFlow<List<WordEntry>> = _searchResults.asStateFlow()
     val manualDialog: StateFlow<ManualMeaningDialogState?> = _manualDialog.asStateFlow()
-    val pendingQuiz = container.promptCoordinator.inAppQuestion
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
     val messages = _messages.asSharedFlow()
-    private var activeReviewSession: ActiveReviewSession? = null
+    val keepAliveStatus: StateFlow<ReminderKeepAliveStatus> = combine(
+        settings,
+        _keepAlivePermissions,
+        reminderController.serviceRunning,
+    ) { settings, permissions, serviceRunning ->
+        reminderController.resolveKeepAliveStatus(
+            reminderEnabled = settings.reminderEnabled,
+            permissions = permissions,
+            serviceRunning = serviceRunning,
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = reminderController.resolveKeepAliveStatus(
+            reminderEnabled = false,
+            permissions = _keepAlivePermissions.value,
+        ),
+    )
 
     fun updateSearchQuery(query: String) {
         searchJob?.cancel()
@@ -100,16 +115,16 @@ class AppViewModel(
 
         searchJob = viewModelScope.launch {
             delay(180)
-            _searchResults.value = container.wordRepository.searchWords(query)
+            _searchResults.value = learningRepository.searchWords(query)
         }
     }
 
     fun addExistingWord(wordId: Long) {
         viewModelScope.launch {
-            val wasEmpty = todayDashboard.value.totalWords == 0
-            val added = container.wordRepository.addExistingWordToToday(
+            val wasEmpty = currentRoundDashboard.value.totalWords == 0
+            val added = learningRepository.addExistingWordToRound(
                 wordId = wordId,
-                date = currentRoundKey(),
+                roundKey = currentRoundKey(),
                 addedFrom = AddSource.SEARCH,
             )
             if (added) {
@@ -122,14 +137,14 @@ class AppViewModel(
     fun generateWordFromQuery(query: String) {
         viewModelScope.launch {
             setBusy(true)
-            val wasEmpty = todayDashboard.value.totalWords == 0
-            when (val result = container.wordRepository.resolveAndAddWord(query, currentRoundKey(), AddSource.SEARCH)) {
+            val wasEmpty = currentRoundDashboard.value.totalWords == 0
+            when (val result = learningRepository.resolveAndAddWord(query, currentRoundKey(), AddSource.SEARCH)) {
                 is AddWordResult.Added -> {
-                    if (result.addedToToday) {
+                    if (result.addedToCurrentRound) {
                         restartReminderCycleIfNeeded(wasEmpty)
                     }
                     emitMessage(
-                        if (result.addedToToday) {
+                        if (result.addedToCurrentRound) {
                             if (result.viaAi) "已用 AI 生成释义并加入当前这一轮" else "已加入当前这一轮"
                         } else {
                             "这个单词已经在当前这一轮里了"
@@ -156,8 +171,8 @@ class AppViewModel(
             runCatching {
                 val entries = WordTextNormalizer.parseBatchImportEntries(rawInput)
                 require(entries.isNotEmpty()) { "先贴一些单词吧，一行一个" }
-                val wasEmpty = todayDashboard.value.totalWords == 0
-                val result = container.wordRepository.addBatchWords(entries, currentRoundKey())
+                val wasEmpty = currentRoundDashboard.value.totalWords == 0
+                val result = learningRepository.addBatchWords(entries, currentRoundKey())
                 if (result.addedCount > 0) {
                     restartReminderCycleIfNeeded(wasEmpty)
                 }
@@ -187,12 +202,12 @@ class AppViewModel(
     fun saveManualMeaning(word: String, rawDefinitions: String) {
         viewModelScope.launch {
             setBusy(true)
-            val wasEmpty = todayDashboard.value.totalWords == 0
+            val wasEmpty = currentRoundDashboard.value.totalWords == 0
             runCatching {
-                container.wordRepository.saveManualMeaning(
+                learningRepository.saveManualMeaning(
                     rawWord = word,
                     rawDefinitions = rawDefinitions,
-                    date = currentRoundKey(),
+                    roundKey = currentRoundKey(),
                     addedFrom = AddSource.AI,
                 )
             }.fold(
@@ -215,7 +230,7 @@ class AppViewModel(
 
     fun saveAiConfig(baseUrl: String, apiKey: String, model: String) {
         viewModelScope.launch {
-            container.wordRepository.saveAiConfig(baseUrl, apiKey, model)
+            settingsRepository.updateAiConfig(baseUrl, apiKey, model)
             emitMessage("AI 接口设置已保存")
         }
     }
@@ -234,10 +249,11 @@ class AppViewModel(
                 return@launch
             }
 
-            container.wordRepository.saveReminderConfig(intervalMinutes, questionsPerSession)
+            settingsRepository.updateReminderConfig(intervalMinutes, questionsPerSession)
             if (settings.value.reminderEnabled) {
-                container.settingsRepository.startReminderCycle()
-                container.reminderController.start()
+                settingsRepository.startReminderCycle()
+                val permissions = refreshKeepAlivePermissions()
+                reminderController.start(permissions)
                 emitMessage("提醒设置已保存，新的倒计时会从现在开始")
             } else {
                 emitMessage("提醒设置已保存")
@@ -264,22 +280,25 @@ class AppViewModel(
                 return@launch
             }
 
-            container.wordRepository.saveHistoricalReviewConfig(wrongChance, fuzzyChance)
+            settingsRepository.updateHistoricalReviewConfig(wrongChance, fuzzyChance)
             emitMessage("历史薄弱词权重已保存")
         }
     }
 
-    fun startReviewBook(type: ReviewBookType) {
+    fun startReviewBook(type: ReviewBookType, preferredWordIds: Set<Long>? = null) {
         viewModelScope.launch {
             val targetCount = settings.value.questionsPerSession.coerceAtLeast(1)
-            val wordIds = container.wordRepository.prepareReviewBookSession(
+            val wordIds = learningRepository.prepareReviewBookSession(
                 type = type,
                 limit = targetCount,
-                date = currentRoundKey(),
+                roundKey = currentRoundKey(),
+                preferredWordIds = preferredWordIds,
             )
             if (wordIds.isEmpty()) {
                 emitMessage(
-                    if (type == ReviewBookType.WRONG) {
+                    if (!preferredWordIds.isNullOrEmpty()) {
+                        "当前筛选下没有可复习的词，换个关键词或筛选条件试试"
+                    } else if (type == ReviewBookType.WRONG) {
                         "错词本还是空的，先做几题再来复习吧"
                     } else {
                         "模糊词本还是空的，先做几题再来复习吧"
@@ -288,43 +307,61 @@ class AppViewModel(
                 return@launch
             }
 
-            activeReviewSession = ActiveReviewSession(
-                type = type,
-                allowedWordIds = wordIds,
-                remainingCount = minOf(targetCount, wordIds.size),
-            )
-            container.settingsRepository.clearReminderSession()
-            container.promptCoordinator.dismissInApp()
-            val question = container.wordRepository.buildNextQuestion(
-                date = currentRoundKey(),
+            val question = learningRepository.buildNextQuestion(
+                roundKey = currentRoundKey(),
                 allowedWordIds = wordIds,
                 reviewBookType = type,
                 includeHistoricalReview = false,
             )
             if (question == null) {
-                activeReviewSession = null
                 emitMessage("这组复习词暂时还出不了题，稍后再试试")
                 return@launch
             }
 
-            container.promptCoordinator.tryShowInApp(question)
-            emitMessage("${reviewBookTitle(type)}专项复习开始了")
+            val permissions = refreshKeepAlivePermissions()
+            when {
+                !permissions.overlayGranted -> {
+                    emitMessage("没有悬浮窗权限时，专项复习无法显示全局弹窗")
+                }
+
+                !permissions.notificationGranted -> {
+                    emitMessage("没有通知权限时，专项复习无法稳定拉起")
+                }
+
+                !permissions.foregroundServiceAllowed -> {
+                    reminderController.startReviewSession(
+                        type = type,
+                        allowedWordIds = wordIds,
+                        roundKey = currentRoundKey(),
+                        questionCount = minOf(targetCount, wordIds.size),
+                    )
+                    emitMessage("系统可能限制特殊用途前台服务；如果专项复习不稳定，再去应用详情页检查限制")
+                }
+
+                else -> {
+                    reminderController.startReviewSession(
+                        type = type,
+                        allowedWordIds = wordIds,
+                        roundKey = currentRoundKey(),
+                        questionCount = minOf(targetCount, wordIds.size),
+                    )
+                    emitMessage("${reviewBookTitle(type)}专项复习开始了")
+                }
+            }
         }
     }
 
-    fun clearTodayWords() {
+    fun archiveCurrentRoundAndStartNewRound() {
         viewModelScope.launch {
-            val clearedCount = container.wordRepository.clearTodayWords(currentRoundKey())
+            val clearedCount = learningRepository.archiveRoundWords(currentRoundKey())
             if (clearedCount <= 0) {
                 emitMessage("当前这一轮没有可归档的单词")
                 return@launch
             }
 
-            activeReviewSession = null
-            container.settingsRepository.startNewRound()
-            container.promptCoordinator.dismissInApp()
+            settingsRepository.startNewRound()
             if (settings.value.reminderEnabled) {
-                container.reminderController.start()
+                reminderController.start(refreshKeepAlivePermissions())
             }
             emitMessage("已归档本轮的 $clearedCount 个单词，并开始新一轮")
         }
@@ -333,102 +370,32 @@ class AppViewModel(
     fun setReminderEnabled(enabled: Boolean) {
         viewModelScope.launch {
             if (enabled) {
-                container.settingsRepository.startReminderCycle()
-                container.reminderController.start()
+                val permissions = refreshKeepAlivePermissions()
+                settingsRepository.startReminderCycle()
+                reminderController.start(permissions)
                 emitMessage(
-                    "提醒已开启，${settings.value.reminderIntervalMinutes} 分钟后会开始本轮，共 ${settings.value.questionsPerSession} 题"
+                    buildString {
+                        append("提醒已开启，${settings.value.reminderIntervalMinutes} 分钟后会开始本轮，共 ${settings.value.questionsPerSession} 题")
+                        if (!permissions.batteryOptimizationIgnored) {
+                            append("。建议把省电策略设为“无限制”，否则保活会不稳定")
+                        }
+                    }
                 )
             } else {
-                activeReviewSession = null
-                container.settingsRepository.stopReminderCycle()
-                container.promptCoordinator.dismissInApp()
-                container.reminderController.stop()
+                settingsRepository.stopReminderCycle()
+                reminderController.stop()
+                refreshKeepAlivePermissions()
                 emitMessage("提醒已关闭")
             }
         }
     }
 
-    fun answerQuiz(question: QuizQuestion, selectedIndex: Int) {
+    fun refreshKeepAliveStatus(ensureService: Boolean = false) {
         viewModelScope.launch {
-            val correct = container.wordRepository.answerQuestion(question, selectedIndex)
-            val remaining = finishQuestionSession(question)
-            if (!correct) {
-                advanceQuizAfterFeedback(question)
-                return@launch
+            val permissions = refreshKeepAlivePermissions()
+            if (ensureService) {
+                reminderController.ensureRunningIfEnabled(permissions)
             }
-
-            if (remaining <= 0) {
-                container.promptCoordinator.dismissInApp(question.questionId)
-                emitMessage(if (isReviewQuestion(question)) "答对了，本次专项复习完成了" else "答对了，这一轮完成了")
-                return@launch
-            }
-
-            container.promptCoordinator.dismissInApp(question.questionId)
-            emitMessage("答对了，还剩 $remaining 题")
-            delay(400)
-            nextQuestionFor(question)?.let { nextQuestion ->
-                container.promptCoordinator.tryShowInApp(nextQuestion)
-            } ?: run {
-                clearSessionAfterExhausted(question)
-                emitMessage(if (isReviewQuestion(question)) "本次专项复习完成了" else "这一轮完成了")
-            }
-        }
-    }
-
-    fun markQuizAsForgotten(question: QuizQuestion) {
-        viewModelScope.launch {
-            container.wordRepository.recordQuizResult(
-                question = question,
-                result = QuizRecordResult.WRONG,
-                selectedAnswer = "完全不会",
-                memoryStrength = MemoryStrength.COMPLETELY_FORGOTTEN,
-            )
-            finishQuestionSession(question)
-        }
-    }
-
-    fun markQuizAsFuzzy(question: QuizQuestion) {
-        viewModelScope.launch {
-            container.wordRepository.recordQuizResult(
-                question = question,
-                result = QuizRecordResult.FUZZY,
-                selectedAnswer = "易混",
-                memoryStrength = MemoryStrength.EASY_CONFUSED,
-            )
-            finishQuestionSession(question)
-        }
-    }
-
-    fun answerQuizWrong(question: QuizQuestion, selectedIndex: Int) {
-        viewModelScope.launch {
-            container.wordRepository.answerQuestion(question, selectedIndex)
-            finishQuestionSession(question)
-        }
-    }
-
-    fun continueQuizAfterFeedback(question: QuizQuestion) {
-        viewModelScope.launch {
-            advanceQuizAfterFeedback(question)
-        }
-    }
-
-    fun snoozeQuiz(question: QuizQuestion) {
-        viewModelScope.launch {
-            container.wordRepository.snoozeQuestion(question)
-            if (isReviewQuestion(question)) {
-                activeReviewSession = null
-            } else {
-                container.settingsRepository.setLastReminderAt(System.currentTimeMillis())
-                container.settingsRepository.clearReminderSession()
-            }
-            container.promptCoordinator.dismissInApp(question.questionId)
-            emitMessage(
-                if (isReviewQuestion(question)) {
-                    "已结束这次专项复习，这道题会稍后再问"
-                } else {
-                    "这道题会在 ${settings.value.reminderIntervalMinutes} 分钟后再问你一次"
-                }
-            )
         }
     }
 
@@ -462,72 +429,15 @@ class AppViewModel(
 
     private suspend fun restartReminderCycleIfNeeded(wasEmpty: Boolean) {
         if (!wasEmpty || !settings.value.reminderEnabled) return
-        container.settingsRepository.startReminderCycle()
-        container.reminderController.start()
+        settingsRepository.startReminderCycle()
+        reminderController.start(refreshKeepAlivePermissions())
     }
 
-    private suspend fun finishQuestionSession(question: QuizQuestion): Int {
-        if (!isReviewQuestion(question)) {
-            return container.settingsRepository.finishAnsweredQuestion()
-        }
-
-        val session = activeReviewSession?.takeIf { it.type == question.reviewBookType } ?: return 0
-        val remaining = (session.remainingCount - 1).coerceAtLeast(0)
-        activeReviewSession = if (remaining > 0) session.copy(remainingCount = remaining) else null
-        return remaining
-    }
-
-    private suspend fun nextQuestionFor(question: QuizQuestion): QuizQuestion? {
-        val reviewSession = activeReviewSession
-        return if (isReviewQuestion(question)) {
-            if (reviewSession == null) return null
-            container.wordRepository.buildNextQuestion(
-                date = question.date,
-                excludeWordId = question.wordId,
-                allowedWordIds = reviewSession.allowedWordIds,
-                reviewBookType = reviewSession.type,
-                includeHistoricalReview = false,
-            )
-        } else {
-            container.wordRepository.buildNextQuestion(
-                date = question.date,
-                excludeWordId = question.wordId,
-            )
+    private fun refreshKeepAlivePermissions(): ReminderKeepAlivePermissions {
+        return reminderController.snapshotKeepAlivePermissions().also {
+            _keepAlivePermissions.value = it
         }
     }
-
-    private suspend fun clearSessionAfterExhausted(question: QuizQuestion) {
-        if (isReviewQuestion(question)) {
-            activeReviewSession = null
-        } else {
-            container.settingsRepository.clearReminderSession()
-        }
-    }
-
-    private suspend fun advanceQuizAfterFeedback(question: QuizQuestion) {
-        container.promptCoordinator.dismissInApp(question.questionId)
-        delay(80)
-        val remaining = if (isReviewQuestion(question)) {
-            activeReviewSession?.remainingCount ?: 0
-        } else {
-            container.settingsRepository.snapshot().sessionRemainingCount
-        }
-        if (remaining <= 0) {
-            emitMessage(if (isReviewQuestion(question)) "本次专项复习完成了" else "这一轮完成了")
-            return
-        }
-
-        delay(250)
-        val nextQuestion = nextQuestionFor(question)
-        if (nextQuestion != null) {
-            container.promptCoordinator.tryShowInApp(nextQuestion)
-        } else {
-            clearSessionAfterExhausted(question)
-            emitMessage(if (isReviewQuestion(question)) "本次专项复习完成了" else "这一轮完成了")
-        }
-    }
-
-    private fun isReviewQuestion(question: QuizQuestion): Boolean = question.reviewBookType != null
 
     private fun reviewBookTitle(type: ReviewBookType): String = when (type) {
         ReviewBookType.WRONG -> "错词本"
@@ -535,11 +445,19 @@ class AppViewModel(
     }
 
     companion object {
-        fun factory(container: AppContainer): ViewModelProvider.Factory {
+        fun factory(
+            learningRepository: LearningRepository,
+            settingsRepository: SettingsRepository,
+            reminderController: ReminderController,
+        ): ViewModelProvider.Factory {
             return object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    return AppViewModel(container) as T
+                    return LearningViewModel(
+                        learningRepository = learningRepository,
+                        settingsRepository = settingsRepository,
+                        reminderController = reminderController,
+                    ) as T
                 }
             }
         }

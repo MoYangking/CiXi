@@ -22,5 +22,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "英语记单词"
+rootProject.name = "CiXi"
 include ':app'

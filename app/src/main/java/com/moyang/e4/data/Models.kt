@@ -1,7 +1,6 @@
 package com.moyang.e4.data
 
 import java.time.Instant
-import java.time.LocalDate
 import java.time.ZoneId
 import java.util.Locale
 
@@ -53,12 +52,13 @@ data class WordEntry(
     val partOfSpeech: String,
     val definitionsZh: List<String>,
     val primaryDefinitionZh: String,
+    val memoryHint: String,
     val source: WordSource,
     val createdAt: Long,
 )
 
-data class DailyDeckItem(
-    val date: String,
+data class RoundDeckItem(
+    val roundKey: String,
     val wordId: Long,
     val addedFrom: AddSource,
     val status: LearningStatus,
@@ -68,13 +68,14 @@ data class DailyDeckItem(
     val nextEligibleAt: Long,
 )
 
-data class TodayDeckWord(
-    val date: String,
+data class CurrentRoundWord(
+    val roundKey: String,
     val wordId: Long,
     val word: String,
     val partOfSpeech: String,
     val primaryDefinitionZh: String,
     val definitionsZh: List<String>,
+    val memoryHint: String,
     val source: WordSource,
     val addedFrom: AddSource,
     val status: LearningStatus,
@@ -83,16 +84,16 @@ data class TodayDeckWord(
     val lastAskedAt: Long?,
 )
 
-data class TodayDashboard(
+data class CurrentRoundDashboard(
     val totalWords: Int,
     val answeredCount: Int,
     val correctRate: Float,
     val masteredCount: Int,
-    val words: List<TodayDeckWord>,
+    val words: List<CurrentRoundWord>,
 )
 
-data class HistoryDay(
-    val date: String,
+data class RoundHistory(
+    val roundKey: String,
     val totalWords: Int,
     val answeredCount: Int,
     val correctCount: Int,
@@ -100,7 +101,7 @@ data class HistoryDay(
     val correctRate: Float,
     val masteredCount: Int,
     val archivedCount: Int,
-    val clearedAt: Long?,
+    val archivedAt: Long?,
     val words: List<HistoryWord>,
     val quizEntries: List<HistoryQuizEntry>,
 )
@@ -111,6 +112,7 @@ data class HistoryWord(
     val partOfSpeech: String,
     val primaryDefinitionZh: String,
     val definitionsZh: List<String>,
+    val memoryHint: String,
     val source: WordSource,
     val addedFrom: AddSource,
     val status: LearningStatus,
@@ -142,6 +144,7 @@ data class ReviewBookWord(
     val partOfSpeech: String,
     val primaryDefinitionZh: String,
     val definitionsZh: List<String>,
+    val memoryHint: String,
     val source: WordSource,
     val lastAskedAt: Long,
     val lastResult: QuizRecordResult,
@@ -151,11 +154,8 @@ data class ReviewBookWord(
     val correctCount: Int,
 )
 
-data class WrongQuestionBookEntry(
-    val entryId: String,
-    val wordId: Long,
-    val word: String,
-    val partOfSpeech: String,
+data class WrongQuestionDetail(
+    val detailId: String,
     val prompt: String,
     val correctAnswer: String,
     val lastWrongAnswer: String?,
@@ -167,22 +167,44 @@ data class WrongQuestionBookEntry(
     val latestAskedAt: Long,
 )
 
+data class WrongQuestionBookWord(
+    val wordId: Long,
+    val word: String,
+    val partOfSpeech: String,
+    val primaryDefinitionZh: String,
+    val definitionsZh: List<String>,
+    val memoryHint: String,
+    val wrongCount: Int,
+    val latestResult: QuizRecordResult,
+    val latestMemoryStrength: MemoryStrength,
+    val lastWrongAt: Long,
+    val latestAskedAt: Long,
+    val details: List<WrongQuestionDetail>,
+)
+
 data class ReviewBooksDashboard(
     val wrongWords: List<ReviewBookWord> = emptyList(),
     val fuzzyWords: List<ReviewBookWord> = emptyList(),
-    val wrongQuestions: List<WrongQuestionBookEntry> = emptyList(),
+    val wrongQuestions: List<WrongQuestionBookWord> = emptyList(),
 )
 
 data class QuizQuestion(
     val questionId: String,
-    val date: String,
+    val roundKey: String,
     val wordId: Long,
     val mode: QuizMode,
     val prompt: String,
     val options: List<String>,
     val correctIndex: Int,
     val meaningText: String,
+    val memoryHint: String,
     val reviewBookType: ReviewBookType? = null,
+)
+
+data class ReminderQuestionAvailability(
+    val hasWords: Boolean,
+    val availableNow: Boolean,
+    val nextEligibleAt: Long?,
 )
 
 data class AiWordMeaningResult(
@@ -195,12 +217,13 @@ data class BatchImportEntry(
     val word: String,
     val partOfSpeech: String,
     val definitionsZh: List<String>,
+    val memoryHint: String,
 )
 
 sealed interface AddWordResult {
     data class Added(
         val entry: WordEntry,
-        val addedToToday: Boolean,
+        val addedToCurrentRound: Boolean,
         val viaAi: Boolean,
     ) : AddWordResult
 
@@ -276,6 +299,13 @@ object WordTextNormalizer {
             .toList()
     }
 
+    fun cleanMemoryHint(raw: String): String {
+        return raw.replace("\n", " ")
+            .replace("\r", " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
     fun parseBatchImportEntries(raw: String): List<BatchImportEntry> {
         return raw.lineSequence()
             .mapIndexedNotNull { index, line ->
@@ -297,6 +327,7 @@ object WordTextNormalizer {
                 word = word,
                 partOfSpeech = "",
                 definitionsZh = emptyList(),
+                memoryHint = "",
             )
 
             2 -> {
@@ -306,16 +337,29 @@ object WordTextNormalizer {
                     word = word,
                     partOfSpeech = "",
                     definitionsZh = definitions,
+                    memoryHint = "",
                 )
             }
 
-            else -> {
-                val definitions = parseManualDefinitions(columns.drop(2).joinToString(" "))
+            3 -> {
+                val definitions = parseManualDefinitions(columns[2])
                 require(definitions.isNotEmpty()) { "第 $lineNumber 行缺少可用释义" }
                 BatchImportEntry(
                     word = word,
                     partOfSpeech = cleanPartOfSpeech(columns[1]),
                     definitionsZh = definitions,
+                    memoryHint = "",
+                )
+            }
+
+            else -> {
+                val definitions = parseManualDefinitions(columns[2])
+                require(definitions.isNotEmpty()) { "第 $lineNumber 行缺少可用释义" }
+                BatchImportEntry(
+                    word = word,
+                    partOfSpeech = cleanPartOfSpeech(columns[1]),
+                    definitionsZh = definitions,
+                    memoryHint = cleanMemoryHint(columns[3]),
                 )
             }
         }
@@ -332,7 +376,7 @@ object WordTextNormalizer {
         return if (delimiter == null) {
             listOf(rawLine.trim())
         } else {
-            rawLine.split(delimiter).map { it.trim() }
+            rawLine.split(delimiter, limit = 4).map { it.trim() }
         }
     }
 
@@ -347,7 +391,7 @@ object WordTextNormalizer {
         return raw.trim().trimEnd('.').lowercase(Locale.US) + "."
     }
 
-    fun todayKey(): String = LocalDate.now().toString()
+    fun initialRoundKey(now: Long = System.currentTimeMillis()): String = createRoundKey(now)
 
     fun createRoundKey(now: Long = System.currentTimeMillis()): String {
         val date = Instant.ofEpochMilli(now)

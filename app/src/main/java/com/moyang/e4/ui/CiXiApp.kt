@@ -18,6 +18,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -61,30 +65,32 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.moyang.e4.data.AddSource
 import com.moyang.e4.data.AppSettings
-import com.moyang.e4.data.HistoryDay
+import com.moyang.e4.data.CurrentRoundDashboard
 import com.moyang.e4.data.HistoryQuizEntry
 import com.moyang.e4.data.HistoryWord
 import com.moyang.e4.data.LearningStatus
 import com.moyang.e4.data.MemoryStrength
 import com.moyang.e4.data.QuizMode
-import com.moyang.e4.data.QuizQuestion
 import com.moyang.e4.data.QuizRecordResult
 import com.moyang.e4.data.ReviewBookType
 import com.moyang.e4.data.ReviewBooksDashboard
 import com.moyang.e4.data.ReviewBookWord
-import com.moyang.e4.data.TodayDashboard
-import com.moyang.e4.data.TodayDeckWord
+import com.moyang.e4.data.CurrentRoundWord
+import com.moyang.e4.data.RoundHistory
 import com.moyang.e4.data.WordEntry
 import com.moyang.e4.data.WordSource
 import com.moyang.e4.data.WordTextNormalizer
-import com.moyang.e4.data.WrongQuestionBookEntry
+import com.moyang.e4.data.WrongQuestionBookWord
+import com.moyang.e4.data.WrongQuestionDetail
+import com.moyang.e4.reminder.ReminderKeepAliveReadyLevel
+import com.moyang.e4.reminder.ReminderKeepAliveStatus
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 private enum class AppTab(val label: String, val iconText: String) {
-    TODAY("今日", "今"),
+    ROUND("本轮", "轮"),
     ADD("添加", "添"),
     REVIEW("复习", "复"),
     HISTORY("记录", "记"),
@@ -132,27 +138,39 @@ private fun ReviewShelf.count(reviewBooks: ReviewBooksDashboard): Int = when (th
     ReviewShelf.WRONG_QUESTIONS -> reviewBooks.wrongQuestions.size
 }
 
+private enum class ReviewSortOption(val label: String) {
+    RECENT_WRONG("最近错题"),
+    WRONG_COUNT("错题次数"),
+}
+
+private enum class QuestionModeFilter(val label: String) {
+    ALL("全部题型"),
+    EN_TO_ZH("英译中"),
+    ZH_TO_EN("中译英"),
+}
+
 @Composable
-fun WordMemoryAppScreen(
-    viewModel: AppViewModel,
-    overlayGranted: Boolean,
-    notificationGranted: Boolean,
+fun CiXiAppScreen(
+    viewModel: LearningViewModel,
     onRequestOverlayPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
     onOpenNotificationSettings: () -> Unit,
+    onOpenAppDetailsSettings: () -> Unit,
+    onRequestIgnoreBatteryOptimizations: () -> Unit,
+    onOpenBatteryOptimizationSettings: () -> Unit,
 ) {
-    val dashboard by viewModel.todayDashboard.collectAsStateWithLifecycle()
-    val historyDays by viewModel.historyDays.collectAsStateWithLifecycle()
+    val currentRoundDashboard by viewModel.currentRoundDashboard.collectAsStateWithLifecycle()
+    val roundHistory by viewModel.roundHistory.collectAsStateWithLifecycle()
     val reviewBooks by viewModel.reviewBooks.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val keepAliveStatus by viewModel.keepAliveStatus.collectAsStateWithLifecycle()
     val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
     val manualDialog by viewModel.manualDialog.collectAsStateWithLifecycle()
-    val pendingQuiz by viewModel.pendingQuiz.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var currentTab by rememberSaveable { mutableStateOf(AppTab.TODAY) }
+    var currentTab by rememberSaveable { mutableStateOf(AppTab.ROUND) }
     var addTab by rememberSaveable { mutableStateOf(AddTab.SEARCH) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var batchInput by rememberSaveable { mutableStateOf("") }
@@ -193,19 +211,19 @@ fun WordMemoryAppScreen(
             },
         ) { innerPadding ->
             when (currentTab) {
-                AppTab.TODAY -> TodayScreen(
+                AppTab.ROUND -> CurrentRoundScreen(
                     modifier = Modifier.padding(innerPadding),
-                    dashboard = dashboard,
+                    dashboard = currentRoundDashboard,
                     reviewBooks = reviewBooks,
                     settings = settings,
-                    overlayGranted = overlayGranted,
-                    notificationGranted = notificationGranted,
-                    onClearToday = viewModel::clearTodayWords,
+                    overlayGranted = keepAliveStatus.overlayGranted,
+                    notificationGranted = keepAliveStatus.notificationGranted,
+                    onArchiveCurrentRound = viewModel::archiveCurrentRoundAndStartNewRound,
                     onToggleReminder = { enabled ->
                         when {
                             !enabled -> viewModel.setReminderEnabled(false)
-                            !overlayGranted -> onRequestOverlayPermission()
-                            !notificationGranted -> onRequestNotificationPermission()
+                            !keepAliveStatus.overlayGranted -> onRequestOverlayPermission()
+                            !keepAliveStatus.notificationGranted -> onRequestNotificationPermission()
                             else -> viewModel.setReminderEnabled(true)
                         }
                     },
@@ -235,41 +253,30 @@ fun WordMemoryAppScreen(
                     modifier = Modifier.padding(innerPadding),
                     reviewBooks = reviewBooks,
                     questionsPerSession = settings.questionsPerSession,
-                    onStartReview = viewModel::startReviewBook,
+                    onStartReview = { type, wordIds -> viewModel.startReviewBook(type, wordIds) },
                     onAddWrongQuestionWord = viewModel::addExistingWord,
                 )
 
                 AppTab.HISTORY -> HistoryScreen(
                     modifier = Modifier.padding(innerPadding),
-                    historyDays = historyDays,
+                    roundHistory = roundHistory,
                 )
 
                 AppTab.SETTINGS -> SettingsScreen(
                     modifier = Modifier.padding(innerPadding),
                     settings = settings,
-                    overlayGranted = overlayGranted,
-                    notificationGranted = notificationGranted,
+                    keepAliveStatus = keepAliveStatus,
                     onSaveConfig = viewModel::saveAiConfig,
                     onSaveReminderConfig = viewModel::saveReminderConfig,
                     onSaveHistoricalReviewConfig = viewModel::saveHistoricalReviewConfig,
                     onOpenOverlaySettings = onOpenOverlaySettings,
                     onOpenNotificationSettings = onOpenNotificationSettings,
+                    onOpenAppDetailsSettings = onOpenAppDetailsSettings,
+                    onRequestIgnoreBatteryOptimizations = onRequestIgnoreBatteryOptimizations,
+                    onOpenBatteryOptimizationSettings = onOpenBatteryOptimizationSettings,
                 )
             }
         }
-    }
-
-    pendingQuiz?.let { question ->
-        QuizDialog(
-            question = question,
-            reminderIntervalMinutes = settings.reminderIntervalMinutes,
-            onAnswer = { index -> viewModel.answerQuiz(question, index) },
-            onAnswerWrong = { index -> viewModel.answerQuizWrong(question, index) },
-            onMarkFuzzy = { viewModel.markQuizAsFuzzy(question) },
-            onMarkForgotten = { viewModel.markQuizAsForgotten(question) },
-            onContinue = { viewModel.continueQuizAfterFeedback(question) },
-            onSnooze = { viewModel.snoozeQuiz(question) },
-        )
     }
 
     manualDialog?.let { dialog ->
@@ -282,14 +289,14 @@ fun WordMemoryAppScreen(
 }
 
 @Composable
-private fun TodayScreen(
+private fun CurrentRoundScreen(
     modifier: Modifier = Modifier,
-    dashboard: TodayDashboard,
+    dashboard: CurrentRoundDashboard,
     reviewBooks: ReviewBooksDashboard,
     settings: AppSettings,
     overlayGranted: Boolean,
     notificationGranted: Boolean,
-    onClearToday: () -> Unit,
+    onArchiveCurrentRound: () -> Unit,
     onToggleReminder: (Boolean) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenReview: () -> Unit,
@@ -429,7 +436,7 @@ private fun TodayScreen(
                 ) {
                     Text("薄弱词入口", style = MaterialTheme.typography.titleLarge)
                     Text(
-                        text = "错词本 ${reviewBooks.wrongWords.size} 个，模糊词本 ${reviewBooks.fuzzyWords.size} 个，错题本 ${reviewBooks.wrongQuestions.size} 道。可以进复习页集中回看并开始专项复习。",
+                        text = "错词本 ${reviewBooks.wrongWords.size} 个，模糊词本 ${reviewBooks.fuzzyWords.size} 个，错题本 ${reviewBooks.wrongQuestions.size} 个词。可以进复习页集中回看并开始专项复习。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -452,7 +459,7 @@ private fun TodayScreen(
             }
         } else {
             items(dashboard.words) { word ->
-                TodayWordCardView(word)
+                CurrentRoundWordCardView(word)
             }
         }
     }
@@ -468,7 +475,7 @@ private fun TodayScreen(
                 Button(
                     onClick = {
                         showClearDialog = false
-                        onClearToday()
+                        onArchiveCurrentRound()
                     }
                 ) {
                     Text("确认开始新一轮")
@@ -587,7 +594,7 @@ private fun AddScreen(
                             .fillMaxWidth()
                             .heightIn(min = 220.dp, max = 320.dp),
                         label = { Text("批量导入内容") },
-                        supportingText = { Text("推荐直接粘贴 Excel 三列：单词<Tab>词性<Tab>中文释义") },
+                        supportingText = { Text("推荐直接粘贴 Excel 三列或四列：单词<Tab>词性<Tab>中文释义<Tab>联想记忆") },
                         minLines = 10,
                         maxLines = 14,
                     )
@@ -604,14 +611,14 @@ private fun AddScreen(
                 item {
                     EmptyCard(
                         title = "推荐导入格式",
-                        text = "1 列：word\n2 列：word<Tab>中文释义1;中文释义2\n3 列：word<Tab>词性<Tab>中文释义1;中文释义2\n也支持手打竖线：word | n. | 文本; 课文",
+                        text = "1 列：word\n2 列：word<Tab>中文释义1;中文释义2\n3 列：word<Tab>词性<Tab>中文释义1;中文释义2\n4 列：word<Tab>词性<Tab>中文释义1;中文释义2<Tab>联想记忆\n也支持手打竖线：word | n./v. | 跳跃；剧增 | （联想：发音像“立扑”）",
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
                 item {
                     EmptyCard(
                         title = "导入逻辑",
-                        text = "带释义的行会直接入库并加入当前轮次；只有单词的行会先查现有词库，再尝试 AI 生成，失败后再请你手动补。",
+                        text = "带释义的行会直接入库并加入当前轮次；如果还带第 4 列联想记忆，也会一起存下来，并在答对答错后的弹窗里显示。只有单词的行会先查现有词库，再尝试 AI 生成，失败后再请你手动补。",
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -625,25 +632,49 @@ private fun ReviewBooksScreen(
     modifier: Modifier = Modifier,
     reviewBooks: ReviewBooksDashboard,
     questionsPerSession: Int,
-    onStartReview: (ReviewBookType) -> Unit,
+    onStartReview: (ReviewBookType, Set<Long>?) -> Unit,
     onAddWrongQuestionWord: (Long) -> Unit,
 ) {
     var selectedShelfName by rememberSaveable { mutableStateOf(ReviewShelf.WRONG_WORDS.name) }
+    var selectedWrongQuestionWordId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var reviewSearchQuery by rememberSaveable { mutableStateOf("") }
+    var reviewSortName by rememberSaveable { mutableStateOf(ReviewSortOption.RECENT_WRONG.name) }
+    var questionModeFilterName by rememberSaveable { mutableStateOf(QuestionModeFilter.ALL.name) }
     val selectedShelf = ReviewShelf.valueOf(selectedShelfName)
+    val selectedWrongQuestionWord = reviewBooks.wrongQuestions
+        .firstOrNull { it.wordId == selectedWrongQuestionWordId }
+    val reviewSort = ReviewSortOption.valueOf(reviewSortName)
+    val questionModeFilter = QuestionModeFilter.valueOf(questionModeFilterName)
+    val filteredWrongWords = reviewBooks.wrongWords
+        .filter { it.matchesSearchQuery(reviewSearchQuery) }
+        .sortedWith(reviewBookWordComparator(reviewSort))
+    val filteredFuzzyWords = reviewBooks.fuzzyWords
+        .filter { it.matchesSearchQuery(reviewSearchQuery) }
+        .sortedWith(reviewBookWordComparator(reviewSort))
+    val filteredWrongQuestions = reviewBooks.wrongQuestions
+        .filter { it.matchesSearchQuery(reviewSearchQuery) }
+        .filter { questionModeFilter.matches(it) }
+        .sortedWith(wrongQuestionBookComparator(reviewSort))
+    val columns = when (selectedShelf) {
+        ReviewShelf.WRONG_QUESTIONS -> GridCells.Fixed(2)
+        ReviewShelf.WRONG_WORDS, ReviewShelf.FUZZY_WORDS -> GridCells.Adaptive(minSize = 280.dp)
+    }
 
-    LazyColumn(
+    LazyVerticalGrid(
+        columns = columns,
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(20.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        item {
+        item(span = { GridItemSpan(maxLineSpan) }) {
             ReviewOverviewCard(
                 reviewBooks = reviewBooks,
                 questionsPerSession = questionsPerSession,
             )
         }
 
-        item {
+        item(span = { GridItemSpan(maxLineSpan) }) {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(ReviewShelf.entries) { shelf ->
                     val count = shelf.count(reviewBooks)
@@ -656,29 +687,54 @@ private fun ReviewBooksScreen(
             }
         }
 
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            ReviewSearchFilterCard(
+                shelf = selectedShelf,
+                searchQuery = reviewSearchQuery,
+                onSearchQueryChange = { reviewSearchQuery = it },
+                sort = reviewSort,
+                onSortChange = { reviewSortName = it.name },
+                questionModeFilter = questionModeFilter,
+                onQuestionModeFilterChange = { questionModeFilterName = it.name },
+            )
+        }
+
         when (selectedShelf) {
             ReviewShelf.WRONG_WORDS -> {
-                item {
+                item(span = { GridItemSpan(maxLineSpan) }) {
                     ReviewSectionHeaderCard(
                         title = selectedShelf.title,
                         subtitle = selectedShelf.subtitle,
-                        countLabel = "${reviewBooks.wrongWords.size} 个词",
+                        countLabel = filteredCountLabel(
+                            filteredCount = filteredWrongWords.size,
+                            totalCount = reviewBooks.wrongWords.size,
+                            unit = "个词",
+                        ),
                         actionLabel = "开始错词专项（$questionsPerSession 题）",
-                        actionEnabled = reviewBooks.wrongWords.isNotEmpty(),
-                        onAction = { onStartReview(ReviewBookType.WRONG) },
+                        actionEnabled = filteredWrongWords.isNotEmpty(),
+                        onAction = {
+                            onStartReview(
+                                ReviewBookType.WRONG,
+                                filteredWrongWords.mapTo(linkedSetOf()) { it.wordId },
+                            )
+                        },
                     )
                 }
 
-                if (reviewBooks.wrongWords.isEmpty()) {
-                    item {
+                if (filteredWrongWords.isEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
                         EmptyCard(
-                            title = selectedShelf.emptyTitle,
-                            text = selectedShelf.emptyText,
+                            title = if (reviewBooks.wrongWords.isEmpty()) selectedShelf.emptyTitle else "没有匹配的错词",
+                            text = if (reviewBooks.wrongWords.isEmpty()) {
+                                selectedShelf.emptyText
+                            } else {
+                                "换个关键词或排序方式试试。"
+                            },
                         )
                     }
                 } else {
-                    items(
-                        items = reviewBooks.wrongWords,
+                    gridItems(
+                        items = filteredWrongWords,
                         key = { it.wordId },
                     ) { word ->
                         ReviewBookWordCard(word)
@@ -687,27 +743,40 @@ private fun ReviewBooksScreen(
             }
 
             ReviewShelf.FUZZY_WORDS -> {
-                item {
+                item(span = { GridItemSpan(maxLineSpan) }) {
                     ReviewSectionHeaderCard(
                         title = selectedShelf.title,
                         subtitle = selectedShelf.subtitle,
-                        countLabel = "${reviewBooks.fuzzyWords.size} 个词",
+                        countLabel = filteredCountLabel(
+                            filteredCount = filteredFuzzyWords.size,
+                            totalCount = reviewBooks.fuzzyWords.size,
+                            unit = "个词",
+                        ),
                         actionLabel = "开始模糊专项（$questionsPerSession 题）",
-                        actionEnabled = reviewBooks.fuzzyWords.isNotEmpty(),
-                        onAction = { onStartReview(ReviewBookType.FUZZY) },
+                        actionEnabled = filteredFuzzyWords.isNotEmpty(),
+                        onAction = {
+                            onStartReview(
+                                ReviewBookType.FUZZY,
+                                filteredFuzzyWords.mapTo(linkedSetOf()) { it.wordId },
+                            )
+                        },
                     )
                 }
 
-                if (reviewBooks.fuzzyWords.isEmpty()) {
-                    item {
+                if (filteredFuzzyWords.isEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
                         EmptyCard(
-                            title = selectedShelf.emptyTitle,
-                            text = selectedShelf.emptyText,
+                            title = if (reviewBooks.fuzzyWords.isEmpty()) selectedShelf.emptyTitle else "没有匹配的模糊词",
+                            text = if (reviewBooks.fuzzyWords.isEmpty()) {
+                                selectedShelf.emptyText
+                            } else {
+                                "换个关键词或排序方式试试。"
+                            },
                         )
                     }
                 } else {
-                    items(
-                        items = reviewBooks.fuzzyWords,
+                    gridItems(
+                        items = filteredFuzzyWords,
                         key = { it.wordId },
                     ) { word ->
                         ReviewBookWordCard(word)
@@ -716,29 +785,109 @@ private fun ReviewBooksScreen(
             }
 
             ReviewShelf.WRONG_QUESTIONS -> {
-                item {
+                item(span = { GridItemSpan(maxLineSpan) }) {
                     ReviewSectionHeaderCard(
                         title = selectedShelf.title,
                         subtitle = selectedShelf.subtitle,
-                        countLabel = "${reviewBooks.wrongQuestions.size} 道题",
+                        countLabel = filteredCountLabel(
+                            filteredCount = filteredWrongQuestions.size,
+                            totalCount = reviewBooks.wrongQuestions.size,
+                            unit = "个词",
+                        ),
                     )
                 }
 
-                if (reviewBooks.wrongQuestions.isEmpty()) {
-                    item {
+                if (filteredWrongQuestions.isEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
                         EmptyCard(
-                            title = selectedShelf.emptyTitle,
-                            text = selectedShelf.emptyText,
+                            title = if (reviewBooks.wrongQuestions.isEmpty()) selectedShelf.emptyTitle else "没有匹配的错题词",
+                            text = if (reviewBooks.wrongQuestions.isEmpty()) {
+                                selectedShelf.emptyText
+                            } else {
+                                "试试清空搜索，或者切换题型筛选。"
+                            },
                         )
                     }
                 } else {
-                    items(
-                        items = reviewBooks.wrongQuestions,
-                        key = { it.entryId },
+                    gridItems(
+                        items = filteredWrongQuestions,
+                        key = { it.wordId },
                     ) { entry ->
                         WrongQuestionBookCard(
                             entry = entry,
-                            onAddWord = { onAddWrongQuestionWord(entry.wordId) },
+                            onOpen = { selectedWrongQuestionWordId = entry.wordId },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    selectedWrongQuestionWord?.let { word ->
+        WrongQuestionWordDialog(
+            word = word,
+            onDismiss = { selectedWrongQuestionWordId = null },
+            onAddWord = {
+                onAddWrongQuestionWord(word.wordId)
+                selectedWrongQuestionWordId = null
+            },
+        )
+    }
+}
+
+@Composable
+private fun ReviewSearchFilterCard(
+    shelf: ReviewShelf,
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
+    sort: ReviewSortOption,
+    onSortChange: (ReviewSortOption) -> Unit,
+    questionModeFilter: QuestionModeFilter,
+    onQuestionModeFilterChange: (QuestionModeFilter) -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = onSearchQueryChange,
+                modifier = Modifier.fillMaxWidth(),
+                label = {
+                    Text(
+                        when (shelf) {
+                            ReviewShelf.WRONG_QUESTIONS -> "搜索单词、释义或错题内容"
+                            else -> "搜索单词或释义"
+                        }
+                    )
+                },
+                singleLine = true,
+            )
+
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(ReviewSortOption.entries) { option ->
+                    FilterChip(
+                        selected = sort == option,
+                        onClick = { onSortChange(option) },
+                        label = { Text(option.label) },
+                    )
+                }
+            }
+
+            if (shelf == ReviewShelf.WRONG_QUESTIONS) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    items(QuestionModeFilter.entries) { filter ->
+                        FilterChip(
+                            selected = questionModeFilter == filter,
+                            onClick = { onQuestionModeFilterChange(filter) },
+                            label = { Text(filter.label) },
                         )
                     }
                 }
@@ -753,6 +902,7 @@ private fun ReviewOverviewCard(
     questionsPerSession: Int,
 ) {
     Card(
+        modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(30.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f)
@@ -839,6 +989,7 @@ private fun ReviewSectionHeaderCard(
     onAction: (() -> Unit)? = null,
 ) {
     Card(
+        modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(26.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f)
@@ -883,7 +1034,7 @@ private fun ReviewSectionHeaderCard(
                 }
             } else {
                 Text(
-                    text = "可以往下翻看具体题目，也可以把对应单词加回当前轮次再练。",
+                    text = "点开单词看详情，也可以把对应单词加回当前轮次再练。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -895,6 +1046,7 @@ private fun ReviewSectionHeaderCard(
 @Composable
 private fun ReviewBookWordCard(word: ReviewBookWord) {
     Card(
+        modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
@@ -956,10 +1108,13 @@ private fun ReviewBookWordCard(word: ReviewBookWord) {
 
 @Composable
 private fun WrongQuestionBookCard(
-    entry: WrongQuestionBookEntry,
-    onAddWord: () -> Unit,
+    entry: WrongQuestionBookWord,
+    onOpen: () -> Unit,
 ) {
     Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpen),
         shape = RoundedCornerShape(22.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
@@ -969,79 +1124,158 @@ private fun WrongQuestionBookCard(
             modifier = Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+            Text(
+                text = entry.word,
+                style = MaterialTheme.typography.titleLarge,
+                fontFamily = FontFamily.Serif,
+            )
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = entry.word,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontFamily = FontFamily.Serif,
-                        )
-                        if (entry.partOfSpeech.isNotBlank()) {
-                            PartOfSpeechBadge(entry.partOfSpeech)
-                        }
-                    }
+                Text(
+                    text = "错了 ${entry.wrongCount} 次",
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WrongQuestionWordDialog(
+    word: WrongQuestionBookWord,
+    onDismiss: () -> Unit,
+    onAddWord: () -> Unit,
+) {
+    val scrollState = rememberScrollState()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(
-                        text = "题型：${quizModeLabel(entry.mode)}",
+                        text = word.word,
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontFamily = FontFamily.Serif,
+                    )
+                    if (word.partOfSpeech.isNotBlank()) {
+                        PartOfSpeechBadge(word.partOfSpeech)
+                    }
+                }
+                Text(
+                    text = word.primaryDefinitionZh,
+                    style = MaterialTheme.typography.bodyLarge,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(scrollState),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (word.definitionsZh.isNotEmpty()) {
+                    Text(
+                        text = word.definitionsZh.joinToString(" / "),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ResultBadge(entry.latestResult)
-                    MemoryStrengthBadge(entry.latestMemoryStrength)
+                    ResultBadge(word.latestResult)
+                    MemoryStrengthBadge(word.latestMemoryStrength)
+                }
+                Text(
+                    text = "累计答错 ${word.wrongCount} 次 · 最近答错 ${formatDateTime(word.lastWrongAt)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                word.details.forEach { detail ->
+                    WrongQuestionDetailCard(detail)
                 }
             }
+        },
+        confirmButton = {
+            Button(onClick = onAddWord) {
+                Text("加入当前轮次")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭")
+            }
+        },
+        shape = RoundedCornerShape(28.dp),
+    )
+}
 
-            Text(
-                text = "最近答错 ${formatDateTime(entry.lastWrongAt)} · 最近作答 ${formatDateTime(entry.latestAskedAt)}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            ReviewDetailBlock(
-                label = "题面",
-                content = entry.prompt,
-                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
-            )
-
-            ReviewDetailBlock(
-                label = "正确答案",
-                content = entry.correctAnswer,
-                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
-            )
-
-            ReviewDetailBlock(
-                label = "上次错答",
-                content = entry.lastWrongAnswer ?: "未记录",
-                containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
-            )
-
+@Composable
+private fun WrongQuestionDetailCard(
+    detail: WrongQuestionDetail,
+) {
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.32f)
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                Text(
+                    text = quizModeLabel(detail.mode),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(modifier = Modifier.weight(1f))
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f),
                 ) {
                     Text(
-                        text = "累计答错 ${entry.wrongCount} 次",
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        style = MaterialTheme.typography.labelLarge,
+                        text = "错了 ${detail.wrongCount} 次",
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        style = MaterialTheme.typography.labelMedium,
                     )
                 }
-                Spacer(modifier = Modifier.weight(1f))
-                OutlinedButton(onClick = onAddWord) {
-                    Text("加入当前轮次")
-                }
             }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ResultBadge(detail.latestResult)
+                MemoryStrengthBadge(detail.latestMemoryStrength)
+            }
+            Text(
+                text = "最近答错 ${formatDateTime(detail.lastWrongAt)} · 最近作答 ${formatDateTime(detail.latestAskedAt)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            ReviewDetailBlock(
+                label = "题面",
+                content = detail.prompt,
+                containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.76f),
+            )
+            ReviewDetailBlock(
+                label = "正确答案",
+                content = detail.correctAnswer,
+                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.48f),
+            )
+            ReviewDetailBlock(
+                label = "上次错答",
+                content = detail.lastWrongAnswer ?: "未记录",
+                containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.42f),
+            )
         }
     }
 }
@@ -1075,10 +1309,71 @@ private fun ReviewDetailBlock(
     }
 }
 
+private fun filteredCountLabel(filteredCount: Int, totalCount: Int, unit: String): String {
+    return if (filteredCount == totalCount) {
+        "$totalCount $unit"
+    } else {
+        "$filteredCount / $totalCount $unit"
+    }
+}
+
+private fun ReviewBookWord.matchesSearchQuery(rawQuery: String): Boolean {
+    val query = rawQuery.trim()
+    if (query.isBlank()) return true
+    return word.contains(query, ignoreCase = true) ||
+        partOfSpeech.contains(query, ignoreCase = true) ||
+        primaryDefinitionZh.contains(query, ignoreCase = true) ||
+        definitionsZh.any { it.contains(query, ignoreCase = true) }
+}
+
+private fun WrongQuestionBookWord.matchesSearchQuery(rawQuery: String): Boolean {
+    val query = rawQuery.trim()
+    if (query.isBlank()) return true
+    return word.contains(query, ignoreCase = true) ||
+        partOfSpeech.contains(query, ignoreCase = true) ||
+        primaryDefinitionZh.contains(query, ignoreCase = true) ||
+        definitionsZh.any { it.contains(query, ignoreCase = true) } ||
+        details.any { detail ->
+            detail.prompt.contains(query, ignoreCase = true) ||
+                detail.correctAnswer.contains(query, ignoreCase = true) ||
+                detail.lastWrongAnswer?.contains(query, ignoreCase = true) == true
+        }
+}
+
+private fun QuestionModeFilter.matches(word: WrongQuestionBookWord): Boolean = when (this) {
+    QuestionModeFilter.ALL -> true
+    QuestionModeFilter.EN_TO_ZH -> word.details.any { it.mode == QuizMode.EN_TO_ZH }
+    QuestionModeFilter.ZH_TO_EN -> word.details.any { it.mode == QuizMode.ZH_TO_EN }
+}
+
+private fun reviewBookWordComparator(sort: ReviewSortOption): Comparator<ReviewBookWord> {
+    return when (sort) {
+        ReviewSortOption.RECENT_WRONG -> compareByDescending<ReviewBookWord> { it.lastAskedAt }
+            .thenByDescending { it.wrongCount }
+            .thenBy { it.word }
+
+        ReviewSortOption.WRONG_COUNT -> compareByDescending<ReviewBookWord> { it.wrongCount }
+            .thenByDescending { it.lastAskedAt }
+            .thenBy { it.word }
+    }
+}
+
+private fun wrongQuestionBookComparator(sort: ReviewSortOption): Comparator<WrongQuestionBookWord> {
+    return when (sort) {
+        ReviewSortOption.RECENT_WRONG -> compareByDescending<WrongQuestionBookWord> { it.lastWrongAt }
+            .thenByDescending { it.wrongCount }
+            .thenBy { it.word }
+
+        ReviewSortOption.WRONG_COUNT -> compareByDescending<WrongQuestionBookWord> { it.wrongCount }
+            .thenByDescending { it.lastWrongAt }
+            .thenBy { it.word }
+    }
+}
+
 @Composable
 private fun HistoryScreen(
     modifier: Modifier = Modifier,
-    historyDays: List<HistoryDay>,
+    roundHistory: List<RoundHistory>,
 ) {
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -1092,7 +1387,7 @@ private fun HistoryScreen(
             )
         }
 
-        if (historyDays.isEmpty()) {
+        if (roundHistory.isEmpty()) {
             item {
                 EmptyCard(
                     title = "还没有历史记录",
@@ -1100,16 +1395,16 @@ private fun HistoryScreen(
                 )
             }
         } else {
-            items(historyDays) { day ->
-                HistoryDayCard(day = day)
+            items(roundHistory) { round ->
+                RoundHistoryCard(round = round)
             }
         }
     }
 }
 
 @Composable
-private fun HistoryDayCard(day: HistoryDay) {
-    var expanded by rememberSaveable(day.date) { mutableStateOf(false) }
+private fun RoundHistoryCard(round: RoundHistory) {
+    var expanded by rememberSaveable(round.roundKey) { mutableStateOf(false) }
 
     Card(
         shape = RoundedCornerShape(26.dp),
@@ -1127,27 +1422,27 @@ private fun HistoryDayCard(day: HistoryDay) {
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = formatRoundLabel(day.date),
+                        text = formatRoundLabel(round.roundKey),
                         style = MaterialTheme.typography.titleLarge,
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
                         text = buildString {
-                            append("正确率 ${(day.correctRate * 100).toInt()}%")
-                            append(" · 掌握 ${day.masteredCount}")
-                            if (day.archivedCount > 0) append(" · 已归档 ${day.archivedCount}")
+                            append("正确率 ${(round.correctRate * 100).toInt()}%")
+                            append(" · 掌握 ${round.masteredCount}")
+                            if (round.archivedCount > 0) append(" · 已归档 ${round.archivedCount}")
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                if (day.clearedAt != null) {
+                if (round.archivedAt != null) {
                     Surface(
                         color = MaterialTheme.colorScheme.tertiaryContainer,
                         shape = RoundedCornerShape(999.dp),
                     ) {
                         Text(
-                            text = "已清空 ${formatTime(day.clearedAt)}",
+                            text = "已归档 ${formatTime(round.archivedAt)}",
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                             style = MaterialTheme.typography.labelMedium,
                         )
@@ -1156,10 +1451,10 @@ private fun HistoryDayCard(day: HistoryDay) {
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                InlineMetric("单词", day.totalWords.toString())
-                InlineMetric("已答", day.answeredCount.toString())
-                InlineMetric("答对", day.correctCount.toString())
-                InlineMetric("答错", day.wrongCount.toString())
+                InlineMetric("单词", round.totalWords.toString())
+                InlineMetric("已答", round.answeredCount.toString())
+                InlineMetric("答对", round.correctCount.toString())
+                InlineMetric("答错", round.wrongCount.toString())
             }
 
             TextButton(onClick = { expanded = !expanded }, modifier = Modifier.align(Alignment.End)) {
@@ -1169,15 +1464,15 @@ private fun HistoryDayCard(day: HistoryDay) {
             if (expanded) {
                 HorizontalDivider()
                 Text("单词明细", style = MaterialTheme.typography.titleMedium)
-                if (day.words.isEmpty()) {
+                if (round.words.isEmpty()) {
                     Text(
-                        text = "这一天还没有单词明细。",
+                        text = "这一轮还没有单词明细。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        day.words.forEach { word ->
+                        round.words.forEach { word ->
                             HistoryWordCard(word)
                         }
                     }
@@ -1185,15 +1480,15 @@ private fun HistoryDayCard(day: HistoryDay) {
 
                 HorizontalDivider()
                 Text("答题记录", style = MaterialTheme.typography.titleMedium)
-                if (day.quizEntries.isEmpty()) {
+                if (round.quizEntries.isEmpty()) {
                     Text(
-                        text = "这一天还没有答题记录。",
+                        text = "这一轮还没有答题记录。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        day.quizEntries.forEach { entry ->
+                        round.quizEntries.forEach { entry ->
                             HistoryQuizEntryRow(entry)
                         }
                     }
@@ -1276,7 +1571,7 @@ private fun HistoryWordCard(word: HistoryWord) {
 
             if (word.archivedAt != null) {
                 Text(
-                    text = "清空时间：${formatDateTime(word.archivedAt)}",
+                    text = "归档时间：${formatDateTime(word.archivedAt)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1353,13 +1648,15 @@ private fun HistoryQuizEntryRow(entry: HistoryQuizEntry) {
 private fun SettingsScreen(
     modifier: Modifier = Modifier,
     settings: AppSettings,
-    overlayGranted: Boolean,
-    notificationGranted: Boolean,
+    keepAliveStatus: ReminderKeepAliveStatus,
     onSaveConfig: (String, String, String) -> Unit,
     onSaveReminderConfig: (String, String) -> Unit,
     onSaveHistoricalReviewConfig: (String, String) -> Unit,
     onOpenOverlaySettings: () -> Unit,
     onOpenNotificationSettings: () -> Unit,
+    onOpenAppDetailsSettings: () -> Unit,
+    onRequestIgnoreBatteryOptimizations: () -> Unit,
+    onOpenBatteryOptimizationSettings: () -> Unit,
 ) {
     var baseUrl by rememberSaveable { mutableStateOf(settings.openAiBaseUrl) }
     var apiKey by rememberSaveable { mutableStateOf(settings.openAiApiKey) }
@@ -1534,139 +1831,149 @@ private fun SettingsScreen(
                 containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.62f)
             ),
         ) {
-            Column(
-                modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text("系统权限", style = MaterialTheme.typography.titleLarge)
-                PermissionRow("悬浮窗权限", overlayGranted, onOpenOverlaySettings)
-                PermissionRow("通知权限", notificationGranted, onOpenNotificationSettings)
-            }
+            KeepAliveStatusCard(
+                status = keepAliveStatus,
+                onOpenOverlaySettings = onOpenOverlaySettings,
+                onOpenNotificationSettings = onOpenNotificationSettings,
+                onOpenAppDetailsSettings = onOpenAppDetailsSettings,
+                onRequestIgnoreBatteryOptimizations = onRequestIgnoreBatteryOptimizations,
+                onOpenBatteryOptimizationSettings = onOpenBatteryOptimizationSettings,
+            )
         }
     }
 }
 
 @Composable
-private fun QuizDialog(
-    question: QuizQuestion,
-    reminderIntervalMinutes: Int,
-    onAnswer: (Int) -> Unit,
-    onAnswerWrong: (Int) -> Unit,
-    onMarkFuzzy: () -> Unit,
-    onMarkForgotten: () -> Unit,
-    onContinue: () -> Unit,
-    onSnooze: () -> Unit,
+private fun KeepAliveStatusCard(
+    status: ReminderKeepAliveStatus,
+    onOpenOverlaySettings: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
+    onOpenAppDetailsSettings: () -> Unit,
+    onRequestIgnoreBatteryOptimizations: () -> Unit,
+    onOpenBatteryOptimizationSettings: () -> Unit,
 ) {
-    var showOptions by rememberSaveable(question.questionId) { mutableStateOf(false) }
-    var feedbackTitle by rememberSaveable(question.questionId) { mutableStateOf<String?>(null) }
+    val (title, summary, accentColor) = when (status.readyLevel) {
+        ReminderKeepAliveReadyLevel.ready -> Triple(
+            if (status.reminderEnabled) "保活状态良好" else "保活条件已就绪",
+            if (status.reminderEnabled) {
+                "悬浮窗、通知、前台服务和电池白名单都已到位，提醒服务的保活链路是完整的。"
+            } else {
+                "系统条件已经备好，之后开启提醒时会更稳定。"
+            },
+            MaterialTheme.colorScheme.primary,
+        )
 
-    AlertDialog(
-        onDismissRequest = {},
-        title = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("单词问答")
+        ReminderKeepAliveReadyLevel.degraded -> Triple(
+            "可运行但不稳定",
+            when {
+                !status.batteryOptimizationIgnored ->
+                    "提醒现在还能运行，但省电策略还没放开，系统更容易把服务回收。"
+                status.reminderEnabled && !status.serviceRunning ->
+                    "提醒开关还是开启的，但常驻服务当前没有跑起来，应用会继续尝试补拉起。"
+                !status.reminderEnabled && status.serviceRunning ->
+                    "提醒开关已经关闭，但服务状态还没完全收拢，稍后会自动归位。"
+                else ->
+                    "当前状态不是完全阻塞，但保活链路还没有闭环。"
+            },
+            MaterialTheme.colorScheme.tertiary,
+        )
+
+        ReminderKeepAliveReadyLevel.blocked -> Triple(
+            "不可运行",
+            when {
+                !status.overlayGranted -> "悬浮窗权限缺失时，提醒服务没法稳定常驻，也无法按时弹题。"
+                !status.notificationGranted -> "通知权限缺失时，系统不会允许提醒以前台服务方式稳定运行。"
+                !status.foregroundServiceAllowed ->
+                    "系统当前限制了“特殊用途前台服务”，提醒服务即使开启，也可能无法被重新拉起。"
+                else -> "提醒服务当前存在阻塞条件，暂时无法稳定保活。"
+            },
+            MaterialTheme.colorScheme.error,
+        )
+    }
+
+    Column(
+        modifier = Modifier.padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("保活状态", style = MaterialTheme.typography.titleLarge)
+        Card(
+            shape = RoundedCornerShape(24.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = accentColor.copy(alpha = 0.12f)
+            ),
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(title, style = MaterialTheme.typography.titleMedium, color = accentColor)
                 Text(
-                    text = when {
-                        feedbackTitle != null -> "正确意思"
-                        showOptions -> "选出正确中文"
-                        else -> "你现在对这个单词的感觉更像哪一种？"
-                    },
+                    text = summary,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = question.prompt,
-                    fontFamily = FontFamily.Serif,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 30.sp,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-
-                when {
-                    feedbackTitle != null -> {
-                        Text(
-                            text = feedbackTitle.orEmpty(),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = formatQuizMeaning(question),
-                            style = MaterialTheme.typography.bodyLarge,
-                        )
-                    }
-
-                    showOptions -> {
-                        question.options.forEachIndexed { index, option ->
-                            Surface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .clickable {
-                                        if (index == question.correctIndex) {
-                                            onAnswer(index)
-                                        } else {
-                                            feedbackTitle = "记错了，正确意思是"
-                                            onAnswerWrong(index)
-                                        }
-                                    },
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-                            ) {
-                                Text(
-                                    text = option,
-                                    modifier = Modifier.padding(14.dp),
-                                    style = MaterialTheme.typography.bodyLarge,
-                                )
-                            }
-                        }
-                    }
-
-                    else -> {
-                        Button(
-                            onClick = { showOptions = true },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("熟悉")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                feedbackTitle = "有点易混，先再看一眼"
-                                onMarkFuzzy()
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("易混")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                feedbackTitle = "完全不会也没关系，正确意思在这里"
-                                onMarkForgotten()
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("完全不会")
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            if (feedbackTitle != null) {
-                TextButton(onClick = onContinue) {
-                    Text("继续")
-                }
+        }
+        PermissionRow("悬浮窗权限", status.overlayGranted, onOpenOverlaySettings)
+        PermissionRow("通知权限", status.notificationGranted, onOpenNotificationSettings)
+        PermissionRow(
+            label = "特殊用途前台服务",
+            granted = status.foregroundServiceAllowed,
+            onClick = onOpenAppDetailsSettings,
+            actionLabel = "去检查",
+            grantedText = "当前未发现系统限制",
+            deniedText = "系统可能限制了该前台服务能力",
+        )
+        PermissionRow(
+            label = "电池优化豁免",
+            granted = status.batteryOptimizationIgnored,
+            onClick = if (status.batteryOptimizationIgnored) {
+                onOpenBatteryOptimizationSettings
             } else {
-                TextButton(onClick = onSnooze) {
-                    Text("${reminderIntervalMinutes} 分钟后再问")
-                }
+                onRequestIgnoreBatteryOptimizations
+            },
+            actionLabel = if (status.batteryOptimizationIgnored) "去设置" else "去申请",
+            grantedText = "当前已设为无限制",
+            deniedText = "当前仍受省电策略影响",
+        )
+        StatusRow(
+            label = "提醒常驻服务",
+            value = when {
+                status.serviceRunning -> "当前运行中"
+                status.reminderEnabled -> "当前未运行"
+                else -> "当前未运行（提醒已关闭）"
+            },
+            healthy = status.serviceRunning || !status.reminderEnabled,
+        )
+        Card(
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f)
+            ),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("额外建议", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = "允许自启动、在最近任务里锁定应用，这两项通常也会影响厂商系统的后台回收策略。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = "如果系统仍会回收后台，可以把“提醒保活”快捷开关加到通知面板。快捷开关可见时，下拉通知栏会顺手触发一次服务自恢复。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = "说明：被系统强行停止（force stop）后，仍然需要重新进入应用；如果只是被厂商后台回收，且快捷开关已经在通知面板可见，下拉通知栏通常也会触发一次补拉起。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-        },
-        dismissButton = {},
-        shape = RoundedCornerShape(30.dp),
-    )
+        }
+    }
 }
 
 @Composable
@@ -1778,7 +2085,7 @@ private fun SearchResultCard(
 }
 
 @Composable
-private fun TodayWordCardView(word: TodayDeckWord) {
+private fun CurrentRoundWordCardView(word: CurrentRoundWord) {
     Card(
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(
@@ -1971,6 +2278,9 @@ private fun PermissionRow(
     label: String,
     granted: Boolean,
     onClick: () -> Unit,
+    actionLabel: String = "去设置",
+    grantedText: String = "当前已允许",
+    deniedText: String = "当前未允许",
 ) {
     Card(
         shape = RoundedCornerShape(22.dp),
@@ -1988,27 +2298,62 @@ private fun PermissionRow(
                 Text(label, style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = if (granted) "当前已允许" else "当前未允许",
+                    text = if (granted) grantedText else deniedText,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             OutlinedButton(onClick = onClick) {
-                Text("去设置")
+                Text(actionLabel)
             }
         }
     }
 }
 
-private fun formatDate(dateKey: String): String {
+@Composable
+private fun StatusRow(
+    label: String,
+    value: String,
+    healthy: Boolean,
+) {
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f)
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(label, style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (healthy) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    },
+                )
+            }
+        }
+    }
+}
+
+private fun formatRoundDate(roundKey: String): String {
     return runCatching {
-        LocalDate.parse(WordTextNormalizer.roundDate(dateKey))
+        LocalDate.parse(WordTextNormalizer.roundDate(roundKey))
             .format(DateTimeFormatter.ofPattern("yyyy 年 M 月 d 日"))
-    }.getOrDefault(dateKey)
+    }.getOrDefault(roundKey)
 }
 
 private fun formatRoundLabel(roundKey: String): String {
-    val dateText = formatDate(roundKey)
+    val dateText = formatRoundDate(roundKey)
     val startedAt = WordTextNormalizer.roundStartedAt(roundKey) ?: return dateText
     return "$dateText · ${formatTime(startedAt)} 开始"
 }
@@ -2102,8 +2447,3 @@ private fun ResultBadge(result: QuizRecordResult) {
     }
 }
 
-private fun formatQuizMeaning(question: QuizQuestion): String {
-    return question.meaningText.ifBlank {
-        question.options.getOrNull(question.correctIndex).orEmpty()
-    }
-}

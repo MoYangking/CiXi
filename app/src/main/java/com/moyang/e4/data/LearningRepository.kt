@@ -1,26 +1,17 @@
 package com.moyang.e4.data
 
-import android.content.Context
-import com.moyang.e4.data.local.Cet4AssetParser
-import com.moyang.e4.data.local.DailyDeckDao
-import com.moyang.e4.data.local.DailyDeckEntity
-import com.moyang.e4.data.local.DeckWordRow
 import com.moyang.e4.data.local.QuizRecordDao
 import com.moyang.e4.data.local.QuizRecordEntity
+import com.moyang.e4.data.local.RoundDeckDao
+import com.moyang.e4.data.local.RoundDeckEntity
+import com.moyang.e4.data.local.RoundWordRow
 import com.moyang.e4.data.local.WordDao
 import com.moyang.e4.data.local.WordEntryEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlin.random.Random
 
-private const val FIVE_MINUTES = 5 * 60 * 1000L
-private const val TWO_MINUTES = 2 * 60 * 1000L
-private const val FIFTEEN_MINUTES = 15 * 60 * 1000L
-private const val FOUR_HOURS = 4 * 60 * 60 * 1000L
 private const val HISTORICAL_REVIEW_CANDIDATE_LIMIT = 24
 
 private data class WrongQuestionAggregationKey(
@@ -30,81 +21,68 @@ private data class WrongQuestionAggregationKey(
     val correctAnswer: String,
 )
 
-class WordRepository(
-    private val appContext: Context,
+/**
+ * Coordinates learning use cases across words, rounds and quiz records.
+ *
+ * Construction, seeding, question formatting and review policies are delegated to focused collaborators.
+ */
+class LearningRepository(
     private val wordDao: WordDao,
-    private val dailyDeckDao: DailyDeckDao,
+    private val roundDeckDao: RoundDeckDao,
     private val quizRecordDao: QuizRecordDao,
     private val settingsRepository: SettingsRepository,
     private val aiMeaningProvider: AiMeaningProvider,
+    private val wordSeeder: WordSeeder,
+    private val quizQuestionFactory: QuizQuestionFactory,
 ) {
-    private val seedMutex = Mutex()
-    @Volatile
-    private var seedPrepared = false
+    suspend fun ensureSeeded() = wordSeeder.seedIfNeeded()
 
-    suspend fun ensureSeeded() {
-        if (seedPrepared) return
-        seedMutex.withLock {
-            if (seedPrepared) return@withLock
-            withContext(Dispatchers.IO) {
-                val entries = Cet4AssetParser.parse(appContext)
-                val seededCount = wordDao.countBySource(WordSource.CET4)
-                if (seededCount == 0) {
-                    wordDao.insertAll(entries)
-                } else {
-                    syncCet4Entries(entries)
-                }
-            }
-            seedPrepared = true
-        }
-    }
-
-    fun observeTodayDashboard(date: String): Flow<TodayDashboard> {
+    fun observeCurrentRoundDashboard(roundKey: String): Flow<CurrentRoundDashboard> {
         return combine(
-            dailyDeckDao.observeDeckWordsByDate(date),
-            quizRecordDao.observeByDate(date),
+            roundDeckDao.observeDeckWordsByRoundKey(roundKey),
+            quizRecordDao.observeByRoundKey(roundKey),
         ) { deckRows, records ->
             val answeredCount = records.count { it.result != QuizRecordResult.SNOOZED }
             val correctCount = records.count { it.result == QuizRecordResult.CORRECT }
             val correctRate = if (answeredCount == 0) 0f else correctCount.toFloat() / answeredCount.toFloat()
-            TodayDashboard(
+            CurrentRoundDashboard(
                 totalWords = deckRows.size,
                 answeredCount = answeredCount,
                 correctRate = correctRate,
                 masteredCount = deckRows.count { it.status == LearningStatus.MASTERED },
-                words = deckRows.map { it.toTodayDeckWord() },
+                words = deckRows.map { it.toCurrentRoundWord() },
             )
         }
     }
 
-    fun observeHistory(): Flow<List<HistoryDay>> {
+    fun observeRoundHistory(): Flow<List<RoundHistory>> {
         return combine(
-            dailyDeckDao.observeAllDeckWords(),
+            roundDeckDao.observeAllDeckWords(),
             quizRecordDao.observeAll(),
         ) { deckRows, records ->
-            val dates = (deckRows.map { it.date } + records.map { it.date }).distinct().sortedDescending()
-            dates.map { date ->
-                val dateDeck = deckRows.filter { it.date == date }
-                val dateRecords = records.filter { it.date == date }
-                val scoredRecords = dateRecords.filter { it.result != QuizRecordResult.SNOOZED }
+            val roundKeys = (deckRows.map { it.roundKey } + records.map { it.roundKey }).distinct().sortedDescending()
+            roundKeys.map { roundKey ->
+                val roundDeck = deckRows.filter { it.roundKey == roundKey }
+                val roundRecords = records.filter { it.roundKey == roundKey }
+                val scoredRecords = roundRecords.filter { it.result != QuizRecordResult.SNOOZED }
                 val correctCount = scoredRecords.count { it.result == QuizRecordResult.CORRECT }
                 val wrongCount = scoredRecords.count { it.result != QuizRecordResult.CORRECT }
                 val answeredCount = scoredRecords.size
-                val recordsByWordId = dateRecords.groupBy { it.wordId }
-                val deckByWordId = dateDeck.associateBy { it.wordId }
-                HistoryDay(
-                    date = date,
-                    totalWords = dateDeck.size,
+                val recordsByWordId = roundRecords.groupBy { it.wordId }
+                val deckByWordId = roundDeck.associateBy { it.wordId }
+                RoundHistory(
+                    roundKey = roundKey,
+                    totalWords = roundDeck.size,
                     answeredCount = answeredCount,
                     correctCount = correctCount,
                     wrongCount = wrongCount,
                     correctRate = if (answeredCount == 0) 0f else correctCount.toFloat() / answeredCount.toFloat(),
-                    masteredCount = dateDeck.count { it.status == LearningStatus.MASTERED },
-                    archivedCount = dateDeck.count { it.isArchived },
-                    clearedAt = dateDeck.mapNotNull { it.archivedAt }.maxOrNull(),
-                    words = dateDeck
+                    masteredCount = roundDeck.count { it.status == LearningStatus.MASTERED },
+                    archivedCount = roundDeck.count { it.isArchived },
+                    archivedAt = roundDeck.mapNotNull { it.archivedAt }.maxOrNull(),
+                    words = roundDeck
                         .sortedWith(
-                            compareByDescending<DeckWordRow> { it.archivedAt ?: Long.MIN_VALUE }
+                            compareByDescending<RoundWordRow> { it.archivedAt ?: Long.MIN_VALUE }
                                 .thenByDescending { it.lastAskedAt ?: Long.MIN_VALUE }
                                 .thenBy { it.word }
                         )
@@ -117,6 +95,7 @@ class WordRepository(
                                 partOfSpeech = row.partOfSpeech,
                                 primaryDefinitionZh = row.primaryDefinitionZh,
                                 definitionsZh = row.definitionsZh,
+                                memoryHint = row.memoryHint,
                                 source = row.source,
                                 addedFrom = row.addedFrom,
                                 status = row.status,
@@ -129,7 +108,7 @@ class WordRepository(
                                 archivedAt = row.archivedAt,
                             )
                         },
-                    quizEntries = dateRecords
+                    quizEntries = roundRecords
                         .sortedByDescending { it.askedAt }
                         .map { record ->
                             val deckRow = deckByWordId[record.wordId]
@@ -153,11 +132,11 @@ class WordRepository(
 
     fun observeReviewBooks(): Flow<ReviewBooksDashboard> {
         return combine(
-            dailyDeckDao.observeAllDeckWords(),
+            roundDeckDao.observeAllDeckWords(),
             quizRecordDao.observeAll(),
         ) { deckRows, records ->
             val latestDeckByWordId = deckRows
-                .sortedBy { WordTextNormalizer.roundStartedAt(it.date) ?: Long.MIN_VALUE }
+                .sortedBy { WordTextNormalizer.roundStartedAt(it.roundKey) ?: Long.MIN_VALUE }
                 .associateBy { it.wordId }
             val scoredRecords = records.filter { it.result != QuizRecordResult.SNOOZED }
             val latestRecords = scoredRecords
@@ -179,6 +158,7 @@ class WordRepository(
                     partOfSpeech = deckRow.partOfSpeech,
                     primaryDefinitionZh = deckRow.primaryDefinitionZh,
                     definitionsZh = deckRow.definitionsZh,
+                    memoryHint = deckRow.memoryHint,
                     source = deckRow.source,
                     lastAskedAt = record.askedAt,
                     lastResult = record.result,
@@ -194,7 +174,7 @@ class WordRepository(
                 }
             }
 
-            val wrongQuestions = scoredRecords
+            val wrongQuestionDetailsByWordId = scoredRecords
                 .groupBy {
                     WrongQuestionAggregationKey(
                         wordId = it.wordId,
@@ -209,9 +189,8 @@ class WordRepository(
                         .filter { it.result == QuizRecordResult.WRONG }
                         .maxByOrNull { it.askedAt }
                         ?: return@mapNotNull null
-                    val deckRow = latestDeckByWordId[key.wordId] ?: return@mapNotNull null
-                    WrongQuestionBookEntry(
-                        entryId = buildString {
+                    key.wordId to WrongQuestionDetail(
+                        detailId = buildString {
                             append(key.wordId)
                             append('-')
                             append(key.mode.name)
@@ -220,9 +199,6 @@ class WordRepository(
                             append('-')
                             append(key.correctAnswer.hashCode())
                         },
-                        wordId = deckRow.wordId,
-                        word = deckRow.word,
-                        partOfSpeech = deckRow.partOfSpeech,
                         prompt = key.prompt,
                         correctAnswer = key.correctAnswer,
                         lastWrongAnswer = lastWrongRecord.selectedAnswer,
@@ -234,8 +210,38 @@ class WordRepository(
                         latestAskedAt = latestRecord.askedAt,
                     )
                 }
+                .groupBy(
+                    keySelector = { it.first },
+                    valueTransform = { it.second },
+                )
+
+            val wrongQuestions = wrongQuestionDetailsByWordId
+                .mapNotNull { (wordId, details) ->
+                    val deckRow = latestDeckByWordId[wordId] ?: return@mapNotNull null
+                    val wordRecords = scoredRecords.filter { it.wordId == wordId }
+                    val latestRecord = wordRecords.maxByOrNull { it.askedAt } ?: return@mapNotNull null
+                    val sortedDetails = details.sortedWith(
+                        compareByDescending<WrongQuestionDetail> { it.lastWrongAt }
+                            .thenByDescending { it.latestAskedAt }
+                            .thenBy { it.prompt }
+                    )
+                    WrongQuestionBookWord(
+                        wordId = deckRow.wordId,
+                        word = deckRow.word,
+                        partOfSpeech = deckRow.partOfSpeech,
+                        primaryDefinitionZh = deckRow.primaryDefinitionZh,
+                        definitionsZh = deckRow.definitionsZh,
+                        memoryHint = deckRow.memoryHint,
+                        wrongCount = sortedDetails.sumOf { it.wrongCount },
+                        latestResult = latestRecord.result,
+                        latestMemoryStrength = latestRecord.memoryStrength,
+                        lastWrongAt = sortedDetails.maxOfOrNull { it.lastWrongAt } ?: return@mapNotNull null,
+                        latestAskedAt = latestRecord.askedAt,
+                        details = sortedDetails,
+                    )
+                }
                 .sortedWith(
-                    compareByDescending<WrongQuestionBookEntry> { it.lastWrongAt }
+                    compareByDescending<WrongQuestionBookWord> { it.lastWrongAt }
                         .thenByDescending { it.latestAskedAt }
                         .thenBy { it.word }
                 )
@@ -257,18 +263,18 @@ class WordRepository(
         }
     }
 
-    suspend fun addExistingWordToToday(
+    suspend fun addExistingWordToRound(
         wordId: Long,
-        date: String? = null,
+        roundKey: String? = null,
         addedFrom: AddSource = AddSource.SEARCH,
     ): Boolean {
         return withContext(Dispatchers.IO) {
-            val roundKey = date ?: settingsRepository.snapshot().activeRoundKey
+            val targetRoundKey = roundKey ?: settingsRepository.snapshot().activeRoundKey
             val now = System.currentTimeMillis()
-            val existing = dailyDeckDao.findByDateAndWord(roundKey, wordId)
+            val existing = roundDeckDao.findByRoundKeyAndWord(targetRoundKey, wordId)
             if (existing != null) {
                 if (!existing.isArchived) return@withContext false
-                dailyDeckDao.update(
+                roundDeckDao.update(
                     existing.copy(
                         addedFrom = addedFrom,
                         isArchived = false,
@@ -278,9 +284,9 @@ class WordRepository(
                 )
                 return@withContext true
             }
-            val inserted = dailyDeckDao.insert(
-                DailyDeckEntity(
-                    date = roundKey,
+            val inserted = roundDeckDao.insert(
+                RoundDeckEntity(
+                    roundKey = targetRoundKey,
                     wordId = wordId,
                     addedFrom = addedFrom,
                     status = LearningStatus.NEW,
@@ -298,11 +304,11 @@ class WordRepository(
 
     suspend fun resolveAndAddWord(
         rawWord: String,
-        date: String? = null,
+        roundKey: String? = null,
         addedFrom: AddSource,
     ): AddWordResult {
         return withContext(Dispatchers.IO) {
-            val roundKey = date ?: settingsRepository.snapshot().activeRoundKey
+            val targetRoundKey = roundKey ?: settingsRepository.snapshot().activeRoundKey
             ensureSeeded()
             val normalized = WordTextNormalizer.normalizeWord(rawWord)
             require(normalized.isNotBlank()) { "单词不能为空" }
@@ -311,7 +317,7 @@ class WordRepository(
             if (existing != null) {
                 return@withContext AddWordResult.Added(
                     entry = existing.toDomain(),
-                    addedToToday = addExistingWordToToday(existing.id, roundKey, addedFrom),
+                    addedToCurrentRound = addExistingWordToRound(existing.id, targetRoundKey, addedFrom),
                     viaAi = false,
                 )
             }
@@ -326,7 +332,7 @@ class WordRepository(
                     )
                     AddWordResult.Added(
                         entry = entry.toDomain(),
-                        addedToToday = addExistingWordToToday(entry.id, roundKey, AddSource.AI),
+                        addedToCurrentRound = addExistingWordToRound(entry.id, targetRoundKey, AddSource.AI),
                         viaAi = true,
                     )
                 },
@@ -343,11 +349,11 @@ class WordRepository(
     suspend fun saveManualMeaning(
         rawWord: String,
         rawDefinitions: String,
-        date: String? = null,
+        roundKey: String? = null,
         addedFrom: AddSource = AddSource.AI,
     ): AddWordResult {
         return withContext(Dispatchers.IO) {
-            val roundKey = date ?: settingsRepository.snapshot().activeRoundKey
+            val targetRoundKey = roundKey ?: settingsRepository.snapshot().activeRoundKey
             val normalized = WordTextNormalizer.normalizeWord(rawWord)
             val definitions = WordTextNormalizer.parseManualDefinitions(rawDefinitions)
             require(normalized.isNotBlank()) { "单词不能为空" }
@@ -362,7 +368,7 @@ class WordRepository(
 
             AddWordResult.Added(
                 entry = entry.toDomain(),
-                addedToToday = addExistingWordToToday(entry.id, roundKey, addedFrom),
+                addedToCurrentRound = addExistingWordToRound(entry.id, targetRoundKey, addedFrom),
                 viaAi = false,
             )
         }
@@ -370,10 +376,10 @@ class WordRepository(
 
     suspend fun addBatchWords(
         entries: List<BatchImportEntry>,
-        date: String? = null,
+        roundKey: String? = null,
     ): BulkAddResult {
         return withContext(Dispatchers.IO) {
-            val roundKey = date ?: settingsRepository.snapshot().activeRoundKey
+            val targetRoundKey = roundKey ?: settingsRepository.snapshot().activeRoundKey
             var addedCount = 0
             var duplicateCount = 0
             var aiCreatedCount = 0
@@ -386,15 +392,16 @@ class WordRepository(
                         word = entry.word,
                         partOfSpeech = entry.partOfSpeech,
                         definitions = entry.definitionsZh,
+                        memoryHint = entry.memoryHint,
                         source = WordSource.CUSTOM_MANUAL,
                     )
-                    val added = addExistingWordToToday(importedEntry.id, roundKey, AddSource.BULK)
+                    val added = addExistingWordToRound(importedEntry.id, targetRoundKey, AddSource.BULK)
                     if (added) addedCount++ else duplicateCount++
                     providedMeaningCount++
                 } else {
-                    when (val result = resolveAndAddWord(entry.word, roundKey, AddSource.BULK)) {
+                    when (val result = resolveAndAddWord(entry.word, targetRoundKey, AddSource.BULK)) {
                         is AddWordResult.Added -> {
-                            if (result.addedToToday) addedCount++ else duplicateCount++
+                            if (result.addedToCurrentRound) addedCount++ else duplicateCount++
                             if (result.viaAi) aiCreatedCount++
                         }
 
@@ -414,7 +421,7 @@ class WordRepository(
     }
 
     suspend fun buildNextQuestion(
-        date: String? = null,
+        roundKey: String? = null,
         excludeWordId: Long? = null,
         allowedWordIds: Set<Long>? = null,
         reviewBookType: ReviewBookType? = null,
@@ -422,10 +429,10 @@ class WordRepository(
     ): QuizQuestion? {
         return withContext(Dispatchers.IO) {
             val settings = settingsRepository.snapshot()
-            val roundKey = date ?: settings.activeRoundKey
+            val targetRoundKey = roundKey ?: settings.activeRoundKey
             ensureSeeded()
             val now = System.currentTimeMillis()
-            val deckRows = dailyDeckDao.getDeckWordsByDate(roundKey)
+            val deckRows = roundDeckDao.getDeckWordsByRoundKey(targetRoundKey)
             if (deckRows.isEmpty()) return@withContext null
             val baseRows = allowedWordIds
                 ?.let { wordIds -> deckRows.filter { it.wordId in wordIds } }
@@ -436,7 +443,7 @@ class WordRepository(
             if (includeHistoricalReview && allowedWordIds == null) {
                 maybeBuildHistoricalReviewQuestion(
                     settings = settings,
-                    roundKey = roundKey,
+                    roundKey = targetRoundKey,
                     currentWordIds = currentWordIds,
                     excludeWordId = excludeWordId,
                     timestamp = now,
@@ -452,12 +459,13 @@ class WordRepository(
             val eligibleRows = candidateRows.filter { it.nextEligibleAt <= now }
             val row = when {
                 eligibleRows.isNotEmpty() -> eligibleRows.minWithOrNull(deckComparator())
-                else -> candidateRows.filter { it.status != LearningStatus.MASTERED }.minWithOrNull(deckComparator())
+                allowedWordIds != null -> candidateRows.minWithOrNull(deckComparator())
                     ?: candidateRows.minByOrNull { it.nextEligibleAt }
+                else -> null
             } ?: return@withContext null
 
             val mode = QuizMode.EN_TO_ZH
-            buildQuestionFromRow(
+            quizQuestionFactory.create(
                 row = row,
                 mode = mode,
                 timestamp = now,
@@ -490,15 +498,37 @@ class WordRepository(
         memoryStrength: MemoryStrength? = null,
     ) {
         withContext(Dispatchers.IO) {
-            val deckItem = dailyDeckDao.findByDateAndWord(question.date, question.wordId) ?: return@withContext
+            val deckItem = roundDeckDao.findByRoundKeyAndWord(question.roundKey, question.wordId) ?: return@withContext
+            val wordEntry = wordDao.findById(question.wordId) ?: return@withContext
             val now = System.currentTimeMillis()
-            val resolvedMemoryStrength = memoryStrength ?: defaultMemoryStrength(result)
-            val updated = applyQuizOutcome(deckItem, result, resolvedMemoryStrength, now)
+            val resolvedMemoryStrength = memoryStrength ?: QuizOutcomePolicy.defaultMemoryStrength(result)
+            val scheduleResult = if (result == QuizRecordResult.SNOOZED) {
+                null
+            } else {
+                ReviewScheduler.review(
+                    current = wordEntry.toReviewScheduleState(),
+                    result = result,
+                    memoryStrength = resolvedMemoryStrength,
+                    now = now,
+                )
+            }
+            val updatedWordEntry = scheduleResult
+                ?.let { result -> wordEntry.applyReviewSchedule(result) }
+                ?: wordEntry
+            val updated = QuizOutcomePolicy.applyToDeck(
+                deckItem = deckItem,
+                result = result,
+                now = now,
+                scheduleResult = scheduleResult,
+            )
 
-            dailyDeckDao.update(updated)
+            roundDeckDao.update(updated)
+            if (updatedWordEntry != wordEntry) {
+                wordDao.update(updatedWordEntry)
+            }
             quizRecordDao.insert(
                 QuizRecordEntity(
-                    date = question.date,
+                    roundKey = question.roundKey,
                     wordId = question.wordId,
                     askedAt = now,
                     mode = question.mode,
@@ -520,50 +550,34 @@ class WordRepository(
         }
     }
 
-    fun observeSettings(): Flow<AppSettings> = settingsRepository.settings
-
-    suspend fun saveAiConfig(baseUrl: String, apiKey: String, model: String) {
-        withContext(Dispatchers.IO) {
-            settingsRepository.updateAiConfig(baseUrl, apiKey, model)
-        }
-    }
-
-    suspend fun saveReminderConfig(intervalMinutes: Int, questionsPerSession: Int) {
-        withContext(Dispatchers.IO) {
-            settingsRepository.updateReminderConfig(intervalMinutes, questionsPerSession)
-        }
-    }
-
-    suspend fun saveHistoricalReviewConfig(wrongChancePercent: Int, fuzzyChancePercent: Int) {
-        withContext(Dispatchers.IO) {
-            settingsRepository.updateHistoricalReviewConfig(wrongChancePercent, fuzzyChancePercent)
-        }
-    }
-
     suspend fun prepareReviewBookSession(
         type: ReviewBookType,
         limit: Int,
-        date: String? = null,
+        roundKey: String? = null,
+        preferredWordIds: Set<Long>? = null,
     ): Set<Long> {
         return withContext(Dispatchers.IO) {
-            val roundKey = date ?: settingsRepository.snapshot().activeRoundKey
+            val targetRoundKey = roundKey ?: settingsRepository.snapshot().activeRoundKey
             val targetStrength = type.toMemoryStrength()
             val candidateWordIds = quizRecordDao.getHistoricalReviewWordIdsByStrength(
                 memoryStrength = targetStrength,
-                excludeDate = null,
+                excludeRoundKey = null,
                 excludeWordId = null,
                 limit = limit.coerceAtLeast(1) * 3,
             ).distinct()
+            val filteredCandidateWordIds = preferredWordIds
+                ?.let { allowed -> candidateWordIds.filter { it in allowed } }
+                ?: candidateWordIds
 
-            if (candidateWordIds.isEmpty()) return@withContext emptySet()
+            if (filteredCandidateWordIds.isEmpty()) return@withContext emptySet()
 
             buildSet {
-                candidateWordIds
+                filteredCandidateWordIds
                     .take(limit.coerceAtLeast(1))
                     .forEach { wordId ->
-                        addExistingWordToToday(
+                        addExistingWordToRound(
                             wordId = wordId,
-                            date = roundKey,
+                            roundKey = targetRoundKey,
                             addedFrom = AddSource.SEARCH,
                         )
                         add(wordId)
@@ -572,19 +586,42 @@ class WordRepository(
         }
     }
 
-    suspend fun hasTodayWords(date: String? = null): Boolean {
+    suspend fun hasRoundWords(roundKey: String? = null): Boolean {
         return withContext(Dispatchers.IO) {
-            val roundKey = date ?: settingsRepository.snapshot().activeRoundKey
-            dailyDeckDao.getActiveByDate(roundKey).isNotEmpty()
+            val targetRoundKey = roundKey ?: settingsRepository.snapshot().activeRoundKey
+            roundDeckDao.getActiveByRoundKey(targetRoundKey).isNotEmpty()
         }
     }
 
-    suspend fun clearTodayWords(date: String? = null): Int {
+    suspend fun getReminderQuestionAvailability(
+        roundKey: String? = null,
+        now: Long = System.currentTimeMillis(),
+    ): ReminderQuestionAvailability {
         return withContext(Dispatchers.IO) {
-            val roundKey = date ?: settingsRepository.snapshot().activeRoundKey
-            val activeWords = dailyDeckDao.getActiveByDate(roundKey)
+            val targetRoundKey = roundKey ?: settingsRepository.snapshot().activeRoundKey
+            val activeWords = roundDeckDao.getActiveByRoundKey(targetRoundKey)
+            if (activeWords.isEmpty()) {
+                return@withContext ReminderQuestionAvailability(
+                    hasWords = false,
+                    availableNow = false,
+                    nextEligibleAt = null,
+                )
+            }
+
+            ReminderQuestionAvailability(
+                hasWords = true,
+                availableNow = activeWords.any { it.nextEligibleAt <= now },
+                nextEligibleAt = activeWords.minOfOrNull { it.nextEligibleAt },
+            )
+        }
+    }
+
+    suspend fun archiveRoundWords(roundKey: String? = null): Int {
+        return withContext(Dispatchers.IO) {
+            val targetRoundKey = roundKey ?: settingsRepository.snapshot().activeRoundKey
+            val activeWords = roundDeckDao.getActiveByRoundKey(targetRoundKey)
             if (activeWords.isEmpty()) return@withContext 0
-            dailyDeckDao.archiveByDate(roundKey, System.currentTimeMillis())
+            roundDeckDao.archiveByRoundKey(targetRoundKey, System.currentTimeMillis())
         }
     }
 
@@ -592,11 +629,13 @@ class WordRepository(
         word: String,
         partOfSpeech: String,
         definitions: List<String>,
+        memoryHint: String = "",
         source: WordSource,
     ): WordEntryEntity {
         val normalized = WordTextNormalizer.normalizeWord(word)
         val cleanedPartOfSpeech = WordTextNormalizer.cleanPartOfSpeech(partOfSpeech)
         val cleanedDefinitions = definitions.flatMap(WordTextNormalizer::cleanDefinitionSegments).distinct()
+        val cleanedMemoryHint = WordTextNormalizer.cleanMemoryHint(memoryHint)
         require(cleanedDefinitions.isNotEmpty()) { "释义不能为空" }
 
         val existing = wordDao.findByNormalizedWord(normalized)
@@ -607,6 +646,7 @@ class WordRepository(
                 partOfSpeech = cleanedPartOfSpeech.ifBlank { existing.partOfSpeech },
                 definitionsZh = cleanedDefinitions,
                 primaryDefinitionZh = cleanedDefinitions.first(),
+                memoryHint = cleanedMemoryHint.ifBlank { existing.memoryHint },
                 source = source,
             )
             if (updated != existing) {
@@ -622,6 +662,7 @@ class WordRepository(
                 partOfSpeech = cleanedPartOfSpeech,
                 definitionsZh = cleanedDefinitions,
                 primaryDefinitionZh = cleanedDefinitions.first(),
+                memoryHint = cleanedMemoryHint,
                 source = source,
                 createdAt = System.currentTimeMillis(),
             )
@@ -636,56 +677,6 @@ class WordRepository(
         }
     }
 
-    private suspend fun buildQuestionFromRow(
-        row: DeckWordRow,
-        mode: QuizMode,
-        timestamp: Long,
-        reviewBookType: ReviewBookType? = null,
-    ): QuizQuestion? {
-        val distractorWords = wordDao.getRandomWordsExcept(row.wordId, 64)
-        val correctDefinition = row.quizDefinition()
-        val fullMeaning = row.fullMeaningText()
-        return when (mode) {
-            QuizMode.EN_TO_ZH -> {
-                val options = buildChoicePool(
-                    correct = correctDefinition,
-                    distractors = distractorWords.map { it.quizDefinition() },
-                    fallback = listOf("边界", "柔软", "迟疑", "宽阔"),
-                ) ?: return null
-                QuizQuestion(
-                    questionId = "${row.wordId}-$timestamp-${mode.name}",
-                    date = row.date,
-                    wordId = row.wordId,
-                    mode = mode,
-                    prompt = row.word,
-                    options = options,
-                    correctIndex = options.indexOf(correctDefinition),
-                    meaningText = fullMeaning,
-                    reviewBookType = reviewBookType,
-                )
-            }
-
-            QuizMode.ZH_TO_EN -> {
-                val options = buildChoicePool(
-                    correct = row.word,
-                    distractors = distractorWords.map { it.word },
-                    fallback = listOf("harbor", "gentle", "narrow", "vivid"),
-                ) ?: return null
-                QuizQuestion(
-                    questionId = "${row.wordId}-$timestamp-${mode.name}",
-                    date = row.date,
-                    wordId = row.wordId,
-                    mode = mode,
-                    prompt = correctDefinition,
-                    options = options,
-                    correctIndex = options.indexOf(row.word),
-                    meaningText = fullMeaning,
-                    reviewBookType = reviewBookType,
-                )
-            }
-        }
-    }
-
     private suspend fun maybeBuildHistoricalReviewQuestion(
         settings: AppSettings,
         roundKey: String,
@@ -696,144 +687,48 @@ class WordRepository(
         val reviewBookType = pickHistoricalReviewBookType(settings) ?: return null
         val historicalWordIds = quizRecordDao.getHistoricalReviewWordIdsByStrength(
             memoryStrength = reviewBookType.toMemoryStrength(),
-            excludeDate = roundKey,
+            excludeRoundKey = roundKey,
             excludeWordId = excludeWordId,
             limit = HISTORICAL_REVIEW_CANDIDATE_LIMIT,
         ).distinct()
         if (historicalWordIds.isEmpty()) return null
+        val historicalEntries = wordDao.findByIds(historicalWordIds).associateBy { it.id }
+        val dueHistoricalWordIds = historicalWordIds.filter { wordId ->
+            val dueAt = historicalEntries[wordId]?.reviewDueAt ?: 0L
+            dueAt <= 0L || dueAt <= timestamp
+        }
+        if (dueHistoricalWordIds.isEmpty()) return null
 
-        val preferredWordIds = historicalWordIds.filterNot(currentWordIds::contains)
-        val reviewWordId = (preferredWordIds.ifEmpty { historicalWordIds }).randomOrNull() ?: return null
+        val preferredWordIds = dueHistoricalWordIds.filterNot(currentWordIds::contains)
+        val reviewWordId = (preferredWordIds.ifEmpty { dueHistoricalWordIds }).randomOrNull() ?: return null
 
-        addExistingWordToToday(
+        addExistingWordToRound(
             wordId = reviewWordId,
-            date = roundKey,
+            roundKey = roundKey,
             addedFrom = AddSource.SEARCH,
         )
 
-        val reviewRow = dailyDeckDao.getDeckWordsByDate(roundKey)
+        val reviewRow = roundDeckDao.getDeckWordsByRoundKey(roundKey)
             .firstOrNull { it.wordId == reviewWordId }
             ?: return null
 
-        return buildQuestionFromRow(
+        return quizQuestionFactory.create(
             row = reviewRow,
             mode = QuizMode.EN_TO_ZH,
             timestamp = timestamp,
         )
     }
 
-    private fun buildChoicePool(
-        correct: String,
-        distractors: List<String>,
-        fallback: List<String>,
-    ): List<String>? {
-        return QuizChoiceFactory.build(correct, distractors, fallback)
-    }
-
-    private fun applyQuizOutcome(
-        deckItem: DailyDeckEntity,
-        result: QuizRecordResult,
-        memoryStrength: MemoryStrength,
-        now: Long,
-    ): DailyDeckEntity {
-        return when (result) {
-            QuizRecordResult.CORRECT -> {
-                val newCorrectCount = deckItem.correctCount + 1
-                val mastered = newCorrectCount >= 2
-                deckItem.copy(
-                    status = if (mastered) LearningStatus.MASTERED else LearningStatus.LEARNING,
-                    correctCount = newCorrectCount,
-                    lastAskedAt = now,
-                    nextEligibleAt = now + if (mastered) FOUR_HOURS else FIFTEEN_MINUTES,
-                )
-            }
-
-            QuizRecordResult.FUZZY -> deckItem.copy(
-                status = LearningStatus.LEARNING,
-                wrongCount = deckItem.wrongCount + 1,
-                lastAskedAt = now,
-                nextEligibleAt = now + FIVE_MINUTES,
-            )
-
-            QuizRecordResult.WRONG -> deckItem.copy(
-                status = LearningStatus.LEARNING,
-                wrongCount = deckItem.wrongCount + 1,
-                lastAskedAt = now,
-                nextEligibleAt = now + when (memoryStrength) {
-                    MemoryStrength.COMPLETELY_FORGOTTEN -> TWO_MINUTES
-                    MemoryStrength.EASY_CONFUSED -> FIVE_MINUTES
-                    else -> FIVE_MINUTES
-                },
-            )
-
-            QuizRecordResult.SNOOZED -> deckItem.copy(
-                status = LearningStatus.LEARNING,
-                lastAskedAt = now,
-                nextEligibleAt = now + FIVE_MINUTES,
-            )
-        }
-    }
-
-    private fun defaultMemoryStrength(result: QuizRecordResult): MemoryStrength = when (result) {
-        QuizRecordResult.CORRECT -> MemoryStrength.FAMILIAR
-        QuizRecordResult.FUZZY -> MemoryStrength.EASY_CONFUSED
-        QuizRecordResult.WRONG -> MemoryStrength.COMPLETELY_FORGOTTEN
-        QuizRecordResult.SNOOZED -> MemoryStrength.UNSPECIFIED
-    }
-
-    private fun pickHistoricalReviewBookType(settings: AppSettings): ReviewBookType? {
-        val wrongChance = settings.historicalWrongReviewChancePercent.coerceIn(0, 100)
-        val fuzzyChance = settings.historicalFuzzyReviewChancePercent.coerceIn(0, 100)
-        val totalChance = (wrongChance + fuzzyChance).coerceAtMost(100)
-        if (totalChance <= 0) return null
-
-        val roll = Random.nextInt(100)
-        if (roll >= totalChance) return null
-        return if (roll < wrongChance) {
-            ReviewBookType.WRONG
-        } else {
-            ReviewBookType.FUZZY
-        }
-    }
+    private fun pickHistoricalReviewBookType(settings: AppSettings): ReviewBookType? =
+        HistoricalReviewSelector.select(settings)
 
     private fun ReviewBookType.toMemoryStrength(): MemoryStrength = when (this) {
         ReviewBookType.WRONG -> MemoryStrength.COMPLETELY_FORGOTTEN
         ReviewBookType.FUZZY -> MemoryStrength.EASY_CONFUSED
     }
 
-    private suspend fun syncCet4Entries(parsedEntries: List<WordEntryEntity>) {
-        val existingEntries = wordDao.getBySource(WordSource.CET4).associateBy { it.normalizedWord }
-        val inserts = mutableListOf<WordEntryEntity>()
-
-        parsedEntries.forEach { parsed ->
-            val existing = existingEntries[parsed.normalizedWord]
-            if (existing == null) {
-                inserts += parsed
-                return@forEach
-            }
-
-            if (
-                existing.partOfSpeech != parsed.partOfSpeech ||
-                existing.definitionsZh != parsed.definitionsZh ||
-                existing.primaryDefinitionZh != parsed.primaryDefinitionZh
-            ) {
-                wordDao.update(
-                    existing.copy(
-                        partOfSpeech = parsed.partOfSpeech,
-                        definitionsZh = parsed.definitionsZh,
-                        primaryDefinitionZh = parsed.primaryDefinitionZh,
-                    )
-                )
-            }
-        }
-
-        if (inserts.isNotEmpty()) {
-            wordDao.insertAll(inserts)
-        }
-    }
-
-    private fun deckComparator(): Comparator<DeckWordRow> {
-        return compareBy<DeckWordRow> { statusRank(it.status) }
+    private fun deckComparator(): Comparator<RoundWordRow> {
+        return compareBy<RoundWordRow> { statusRank(it.status) }
             .thenBy { it.nextEligibleAt }
             .thenBy { it.lastAskedAt ?: 0L }
             .thenBy { it.word }
@@ -845,14 +740,15 @@ class WordRepository(
         LearningStatus.MASTERED -> 2
     }
 
-    private fun DeckWordRow.toTodayDeckWord(): TodayDeckWord {
-        return TodayDeckWord(
-            date = date,
+    private fun RoundWordRow.toCurrentRoundWord(): CurrentRoundWord {
+        return CurrentRoundWord(
+            roundKey = roundKey,
             wordId = wordId,
             word = word,
             partOfSpeech = partOfSpeech,
             primaryDefinitionZh = primaryDefinitionZh,
             definitionsZh = definitionsZh,
+            memoryHint = memoryHint,
             source = source,
             addedFrom = addedFrom,
             status = status,
@@ -862,23 +758,26 @@ class WordRepository(
         )
     }
 
-    private fun DeckWordRow.quizDefinition(): String {
-        return definitionsZh.randomOrNull() ?: primaryDefinitionZh
+    private fun WordEntryEntity.toReviewScheduleState(): ReviewScheduleState {
+        return ReviewScheduleState(
+            reviewCount = reviewCount,
+            intervalDays = reviewIntervalDays,
+            easeFactor = reviewEaseFactor,
+            dueAt = reviewDueAt,
+            lastReviewedAt = lastReviewedAt,
+            lapseCount = lapseCount,
+        )
     }
 
-    private fun DeckWordRow.fullMeaningText(): String {
-        val definitions = definitionsZh.ifEmpty { listOf(primaryDefinitionZh) }
-        return buildString {
-            if (partOfSpeech.isNotBlank()) {
-                append(partOfSpeech)
-                append(' ')
-            }
-            append(definitions.joinToString(" / "))
-        }.trim()
-    }
-
-    private fun com.moyang.e4.data.local.WordEntryEntity.quizDefinition(): String {
-        return definitionsZh.randomOrNull() ?: primaryDefinitionZh
+    private fun WordEntryEntity.applyReviewSchedule(scheduleResult: ReviewScheduleResult): WordEntryEntity {
+        return copy(
+            reviewCount = scheduleResult.state.reviewCount,
+            reviewIntervalDays = scheduleResult.state.intervalDays,
+            reviewEaseFactor = scheduleResult.state.easeFactor,
+            reviewDueAt = scheduleResult.state.dueAt,
+            lastReviewedAt = scheduleResult.state.lastReviewedAt,
+            lapseCount = scheduleResult.state.lapseCount,
+        )
     }
 
     private fun WordEntryEntity.toDomain(): WordEntry {
@@ -888,6 +787,7 @@ class WordRepository(
             partOfSpeech = partOfSpeech,
             definitionsZh = definitionsZh,
             primaryDefinitionZh = primaryDefinitionZh,
+            memoryHint = memoryHint,
             source = source,
             createdAt = createdAt,
         )

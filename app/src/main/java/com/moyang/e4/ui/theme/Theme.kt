@@ -52,7 +52,7 @@ private val LightColorScheme = lightColorScheme(
 )
 
 @Composable
-fun 英语记单词Theme(
+fun CiXiTheme(
     darkTheme: Boolean = false,
     content: @Composable () -> Unit
 ) {

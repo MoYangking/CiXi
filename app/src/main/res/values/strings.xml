@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">英语记单词</string>
+    <string name="app_name">词隙</string>
     <string name="reminder_channel_name">单词提醒</string>
     <string name="reminder_channel_description">按你设定的节奏弹出单词小测</string>
     <string name="reminder_notification_title">单词提醒进行中</string>
@@ -8,5 +8,12 @@
     <string name="reminder_notification_countdown_text">距离下一轮还有 %1$s</string>
     <string name="reminder_notification_due_now">下一轮已到点，马上会弹出</string>
     <string name="reminder_notification_waiting_unlock">下一轮已准备好，解锁后会立刻弹出</string>
+    <string name="reminder_notification_session_waiting">这一轮还剩 %1$d 题，下一题约 %2$s 后出现</string>
+    <string name="reminder_notification_cooling_text">当前单词还在复习冷却中，约 %1$s 后继续</string>
+    <string name="reminder_notification_long_cooling_text">当前轮次都在复习冷却中，约 %1$s 后继续；想继续学新词可归档后开始新一轮</string>
     <string name="reminder_notification_empty_deck">当前轮次还没有单词，先去添加后才会开始提醒</string>
+    <string name="reminder_tile_label">提醒保活</string>
+    <string name="reminder_tile_active">提醒运行中</string>
+    <string name="reminder_tile_inactive">提醒待恢复</string>
+    <string name="reminder_tile_disabled">提醒已关闭</string>
 </resources>

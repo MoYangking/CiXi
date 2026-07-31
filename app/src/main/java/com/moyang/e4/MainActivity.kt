@@ -1,47 +1,52 @@
 package com.moyang.e4
 
 import android.Manifest
-import android.os.Bundle
 import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
+import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.moyang.e4.ui.theme.英语记单词Theme
 import com.moyang.e4.reminder.canDrawOverlaysCompat
-import com.moyang.e4.reminder.hasNotificationPermissionCompat
+import com.moyang.e4.reminder.canUseSpecialUseForegroundServiceCompat
+import com.moyang.e4.reminder.openAppDetailsSettings
+import com.moyang.e4.reminder.openBatteryOptimizationSettings
 import com.moyang.e4.reminder.openNotificationPermissionSettings
 import com.moyang.e4.reminder.openOverlayPermissionSettings
-import com.moyang.e4.ui.AppViewModel
-import com.moyang.e4.ui.WordMemoryAppScreen
+import com.moyang.e4.reminder.requestIgnoreBatteryOptimizations
+import com.moyang.e4.ui.LearningViewModel
+import com.moyang.e4.ui.CiXiAppScreen
+import com.moyang.e4.ui.theme.CiXiTheme
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            英语记单词Theme {
+            CiXiTheme {
                 val context = LocalContext.current
                 val lifecycleOwner = LocalLifecycleOwner.current
-                val viewModel: AppViewModel = viewModel(
-                    factory = AppViewModel.factory(context.appContainer())
+                val container = context.appContainer()
+                val viewModel: LearningViewModel = viewModel(
+                    factory = LearningViewModel.factory(
+                        learningRepository = container.learningRepository,
+                        settingsRepository = container.settingsRepository,
+                        reminderController = container.reminderController,
+                    )
                 )
-                var overlayGranted by remember { mutableStateOf(context.canDrawOverlaysCompat()) }
-                var notificationGranted by remember { mutableStateOf(context.hasNotificationPermissionCompat()) }
                 val notificationPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission(),
                 ) { granted ->
-                    notificationGranted = context.hasNotificationPermissionCompat()
-                    if (granted && overlayGranted) {
+                    viewModel.refreshKeepAliveStatus(ensureService = true)
+                    if (granted && context.canDrawOverlaysCompat()) {
+                        if (!context.canUseSpecialUseForegroundServiceCompat()) {
+                            viewModel.showMessage("系统可能限制特殊用途前台服务；如果提醒不稳定，再去应用详情页检查限制")
+                        }
                         viewModel.setReminderEnabled(true)
                     } else if (!granted) {
                         viewModel.showMessage("没有通知权限时，提醒服务无法稳定工作")
@@ -51,28 +56,31 @@ class MainActivity : ComponentActivity() {
                 DisposableEffect(lifecycleOwner) {
                     val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
                         if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-                            overlayGranted = context.canDrawOverlaysCompat()
-                            notificationGranted = context.hasNotificationPermissionCompat()
+                            viewModel.refreshKeepAliveStatus(ensureService = true)
                         }
                     }
                     lifecycleOwner.lifecycle.addObserver(observer)
                     onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
                 }
 
-                WordMemoryAppScreen(
+                CiXiAppScreen(
                     viewModel = viewModel,
-                    overlayGranted = overlayGranted,
-                    notificationGranted = notificationGranted,
                     onRequestOverlayPermission = { context.openOverlayPermissionSettings() },
                     onRequestNotificationPermission = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                         } else {
+                            if (!context.canUseSpecialUseForegroundServiceCompat()) {
+                                viewModel.showMessage("系统可能限制特殊用途前台服务；如果提醒不稳定，再去应用详情页检查限制")
+                            }
                             viewModel.setReminderEnabled(true)
                         }
                     },
                     onOpenOverlaySettings = { context.openOverlayPermissionSettings() },
                     onOpenNotificationSettings = { context.openNotificationPermissionSettings() },
+                    onOpenAppDetailsSettings = { context.openAppDetailsSettings() },
+                    onRequestIgnoreBatteryOptimizations = { context.requestIgnoreBatteryOptimizations() },
+                    onOpenBatteryOptimizationSettings = { context.openBatteryOptimizationSettings() },
                 )
             }
         }

@@ -13,6 +13,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.appDataStore by preferencesDataStore(name = "word_memory_settings")
+private const val RUNTIME_PREFS_NAME = "word_memory_runtime"
+private const val KEY_REMINDER_ENABLED_SNAPSHOT = "reminder_enabled_snapshot"
 private const val DEFAULT_REMINDER_INTERVAL_MINUTES = 5
 private const val DEFAULT_QUESTIONS_PER_SESSION = 1
 private const val DEFAULT_HISTORICAL_WRONG_REVIEW_CHANCE_PERCENT = 10
@@ -28,7 +30,7 @@ data class AppSettings(
     val openAiApiKey: String = "",
     val openAiModel: String = "gpt-4.1-mini",
     val lastReminderAt: Long = 0L,
-    val activeRoundKey: String = WordTextNormalizer.todayKey(),
+    val activeRoundKey: String = WordTextNormalizer.initialRoundKey(),
     val sessionRemainingCount: Int = 0,
 )
 
@@ -60,12 +62,13 @@ class SettingsRepository(private val context: Context) {
             openAiApiKey = preferences[Keys.openAiApiKey].orEmpty(),
             openAiModel = preferences[Keys.openAiModel] ?: "gpt-4.1-mini",
             lastReminderAt = preferences[Keys.lastReminderAt] ?: 0L,
-            activeRoundKey = preferences[Keys.activeRoundKey] ?: WordTextNormalizer.todayKey(),
+            activeRoundKey = preferences[Keys.activeRoundKey] ?: WordTextNormalizer.initialRoundKey(),
             sessionRemainingCount = preferences[Keys.sessionRemainingCount] ?: 0,
         )
     }
 
     suspend fun ensureInitialized() {
+        var reminderEnabled = false
         update { preferences ->
             if (preferences[Keys.reminderIntervalMinutes] == null) {
                 preferences[Keys.reminderIntervalMinutes] = DEFAULT_REMINDER_INTERVAL_MINUTES
@@ -80,12 +83,14 @@ class SettingsRepository(private val context: Context) {
                 preferences[Keys.historicalFuzzyReviewChancePercent] = DEFAULT_HISTORICAL_FUZZY_REVIEW_CHANCE_PERCENT
             }
             if (preferences[Keys.activeRoundKey].isNullOrBlank()) {
-                preferences[Keys.activeRoundKey] = WordTextNormalizer.todayKey()
+                preferences[Keys.activeRoundKey] = WordTextNormalizer.initialRoundKey()
             }
             if (preferences[Keys.sessionRemainingCount] == null) {
                 preferences[Keys.sessionRemainingCount] = 0
             }
+            reminderEnabled = preferences[Keys.reminderEnabled] ?: false
         }
+        persistReminderEnabledSnapshot(reminderEnabled)
     }
 
     suspend fun snapshot(): AppSettings {
@@ -95,6 +100,7 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setReminderEnabled(enabled: Boolean) {
         update { it[Keys.reminderEnabled] = enabled }
+        persistReminderEnabledSnapshot(enabled)
     }
 
     suspend fun updateReminderConfig(intervalMinutes: Int, questionsPerSession: Int) {
@@ -142,6 +148,7 @@ class SettingsRepository(private val context: Context) {
             it[Keys.lastReminderAt] = now
             it[Keys.sessionRemainingCount] = 0
         }
+        persistReminderEnabledSnapshot(true)
     }
 
     suspend fun beginReminderSession(
@@ -153,6 +160,7 @@ class SettingsRepository(private val context: Context) {
             it[Keys.lastReminderAt] = now
             it[Keys.sessionRemainingCount] = questionCount.coerceIn(1, 20)
         }
+        persistReminderEnabledSnapshot(true)
     }
 
     suspend fun finishAnsweredQuestion(): Int {
@@ -174,6 +182,19 @@ class SettingsRepository(private val context: Context) {
             it[Keys.reminderEnabled] = false
             it[Keys.sessionRemainingCount] = 0
         }
+        persistReminderEnabledSnapshot(false)
+    }
+
+    fun peekReminderEnabled(): Boolean {
+        return context.getSharedPreferences(RUNTIME_PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_REMINDER_ENABLED_SNAPSHOT, false)
+    }
+
+    private fun persistReminderEnabledSnapshot(enabled: Boolean) {
+        context.getSharedPreferences(RUNTIME_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_REMINDER_ENABLED_SNAPSHOT, enabled)
+            .apply()
     }
 
     private suspend fun update(block: suspend (MutablePreferences) -> Unit) {
