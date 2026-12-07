@@ -1,0 +1,35 @@
+name: CiXi debug APK
+on:
+  push:
+    branches: [build/debug-apk]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install required Android SDK
+        run: sdkmanager "platforms;android-36.1" "build-tools;36.0.0"
+      - name: Build signed debug APK
+        run: bash ./gradlew --no-daemon assembleDebug
+      - name: Verify APK signature and prepare artifact
+        run: |
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$APK"
+          mkdir -p dist
+          cp "$APK" dist/CiXi-debug.apk
+          sha256sum dist/CiXi-debug.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CiXi-debug-APK
+          path: dist/CiXi-debug.apk
+          if-no-files-found: error
+          retention-days: 30
